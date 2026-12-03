@@ -65,3 +65,31 @@ def test_stream_id_is_kept_out_of_uri_and_migrated():
 def test_stream_id_too_long():
     with pytest.raises(ValueError):
         FeedConfig(id="a", name="A", stream_id="x" * 513)
+
+
+@pytest.mark.parametrize("typed, host, extra", [
+    ("192.168.1.50", "192.168.1.50", {}),
+    (" 192.168.1.50 ", "192.168.1.50", {}),
+    ("192.168.1.50:7001", "192.168.1.50", {"port": 7001}),
+    ("srt://live.castr.io:9998", "live.castr.io", {"port": 9998}),
+    ("srt://live.castr.io:9998?streamid=%23%21%3A%3Ar%3Dlive%2Fk&latency=800&mode=caller",
+     "live.castr.io", {"port": 9998, "stream_id": "#!::r=live/k", "latency_ms": 800, "srt_mode": "caller"}),
+    ("fe80::1", "fe80::1", {}),
+    ("[fe80::1]:9000", "fe80::1", {"port": 9000}),
+])
+def test_split_address(typed, host, extra):
+    assert srt.split_address(typed) == {"host": host, **extra}
+
+
+def test_pasted_url_fills_feed_fields():
+    d = _feed_fields({"id": "c", "name": "C", "srt_mode": "listener", "port": 9001,
+                      "host": "srt://live.castr.io:9998?mode=caller&streamid=abc"})
+    c = FeedConfig(**d)
+    assert (c.srt_mode, c.host, c.port, c.stream_id) == ("caller", "live.castr.io", 9998, "abc")
+    assert c.uri == "srt://live.castr.io:9998?mode=caller&latency=500"
+
+
+@pytest.mark.parametrize("bad", ["cam 1", "bad/host", "a..b"])
+def test_bad_host_rejected(bad):
+    with pytest.raises(ValueError):
+        FeedConfig(id="a", name="A", srt_mode="caller", host=bad)

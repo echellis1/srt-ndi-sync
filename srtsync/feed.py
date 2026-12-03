@@ -171,6 +171,10 @@ class Feed:
         # set the URI as a property, not in the launch string, so passphrases
         # with quotes or spaces can't break parsing
         src = pipe.get_by_name("src")
+        if Gst.Uri.from_string(self.cfg.uri) is None:
+            self._ingest = pipe
+            self._fail(f"invalid SRT address: {self.cfg.uri}")
+            return
         src.set_property("uri", self.cfg.uri)
         if self.cfg.stream_id:
             # set directly: stream IDs often contain #!:: , = which a URI would mangle

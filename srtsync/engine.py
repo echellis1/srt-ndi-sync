@@ -44,6 +44,14 @@ def _feed_fields(data: dict) -> dict:
     data = dict(data)
     if "uri" in data and "srt_mode" not in data:
         data.update(srt.parse_uri(data["uri"]))
+    if isinstance(data.get("host"), str):
+        # a pasted URL or host:port fills in the other fields it contains,
+        # without overriding values typed into those fields
+        parsed = srt.split_address(data["host"])
+        data["host"] = parsed.pop("host")
+        for k, v in parsed.items():
+            if k in ("port", "srt_mode") or not data.get(k):
+                data[k] = v
     data = _pick(FeedConfig, data)
     for k in ("port", "latency_ms"):
         if k in data:
