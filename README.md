@@ -93,6 +93,12 @@ to 4 times the round trip) and an optional passphrase (10 to 79 characters, and
 it must match the camera). Passphrases are saved in `config.json` on this
 computer and never sent back to the browser.
 
+A feed can also send an optional **stream ID**. This is not the passphrase: it's
+a label the caller sends when it connects, so a server knows which stream you
+want. Restreaming services such as Castr, and some decoders, need it in caller
+mode, often in a form like `#!::r=live/stream-key,m=request`. Paste it exactly as
+the service gives it.
+
 Hardware decoding is automatic. GStreamer picks VideoToolbox on macOS, the GPU
 decoder (NVIDIA, Intel or AMD) on Windows, and VA-API or NVIDIA on Linux. To
 force one, set *Decoder* on the admin page, for example `vtdec_hw`,

@@ -140,6 +140,7 @@
     <label><span data-s-label="port"></span> <input data-s="port" type="number" min="1" max="65535"></label>
     <label data-s-wrap="local_port">Local port <input data-s="local_port" type="number" min="1" max="65535" placeholder="same as port"></label>
     <label>SRT latency (ms) <input data-s="latency_ms" type="number" min="20" max="8000" step="10"></label>
+    <label>Stream ID (optional) <input data-s="stream_id" placeholder="none" spellcheck="false" autocomplete="off"></label>
     <label>Passphrase <input data-s="passphrase" type="password" autocomplete="new-password"></label>
     <label data-s-wrap="clear" class="muted" style="grid-auto-flow:column;justify-content:start;align-items:center">
       <input data-s="clear_passphrase" type="checkbox"> Remove passphrase</label>
@@ -173,6 +174,7 @@ function srtFields(box) {
     fill(f) {
       for (const k of ["srt_mode", "host", "port", "latency_ms"]) q(k).value = f[k];
       q("local_port").value = f.local_port ?? "";
+      q("stream_id").value = f.stream_id ?? "";
       q("passphrase").value = "";
       q("clear_passphrase").checked = false;
       passSet = !!f.passphrase_set;
@@ -184,7 +186,7 @@ function srtFields(box) {
         srt_mode: q("srt_mode").value, host: q("host").value.trim(),
         port: parseInt(q("port").value, 10), latency_ms: parseInt(q("latency_ms").value, 10),
         local_port: lp === "" ? null : parseInt(lp, 10),
-        passphrase: q("passphrase").value, clear_passphrase: q("clear_passphrase").checked,
+        stream_id: q("stream_id").value.trim(), passphrase: q("passphrase").value, clear_passphrase: q("clear_passphrase").checked,
       };
     },
   };
@@ -259,7 +261,8 @@ function updateCard(card, f, settings) {
   q("fps").textContent = s.fps ? s.fps.toFixed(1) : "–";
   q("kbps").textContent = s.bitrate_kbps ? (s.bitrate_kbps / 1000).toFixed(1) + " Mb/s" : "–";
   q("render").textContent = fmt(s.capture_to_render_ms);
-  q("uri").textContent = f.uri + (f.passphrase_set ? " (encrypted)" : "");
+  q("uri").textContent = f.uri + (f.stream_id ? `, stream ID "${f.stream_id}"` : "")
+    + (f.passphrase_set ? " (encrypted)" : "");
   let warn = card.saveError || s.error || "";
   if (!warn && s.state === "live" && f.mode === "timecode" && !s.timecode_seen)
     warn = "No timecode in this stream. Check NTP/timecode on the camera, or use Manual mode.";

@@ -6,8 +6,11 @@ from urllib.parse import parse_qs, quote, urlsplit
 MODES = ("listener", "caller", "rendezvous")
 
 
+MAX_STREAM_ID = 512  # bytes, SRT protocol limit
+
+
 def validate(mode: str, host: str, port: int, local_port: int | None, latency_ms: int,
-             passphrase: str) -> None:
+             passphrase: str, stream_id: str = "") -> None:
     if mode not in MODES:
         raise ValueError(f"SRT mode must be one of {', '.join(MODES)}")
     if not 1 <= int(port) <= 65535:
@@ -20,6 +23,8 @@ def validate(mode: str, host: str, port: int, local_port: int | None, latency_ms
         raise ValueError("SRT latency must be 20-8000 ms")
     if passphrase and not 10 <= len(passphrase) <= 79:
         raise ValueError("SRT passphrase must be 10-79 characters")
+    if len(stream_id.encode()) > MAX_STREAM_ID:
+        raise ValueError(f"SRT stream ID must be at most {MAX_STREAM_ID} bytes")
 
 
 def build_uri(mode: str, host: str, port: int, local_port: int | None, latency_ms: int,
@@ -56,6 +61,8 @@ def parse_uri(uri: str) -> dict:
         "latency_ms": int(q.get("latency", 500)),
         "passphrase": q.get("passphrase", ""),
     }
+    if "streamid" in q:
+        out["stream_id"] = q["streamid"]
     if "localport" in q:
         out["local_port"] = int(q["localport"])
     return out
