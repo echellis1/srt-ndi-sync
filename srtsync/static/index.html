@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SRT NDI Sync</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #fff; --text: #1b1f24; --muted: #5f6b7a; --border: #dde1e6;
+    --accent: #2563eb; --ok: #15803d; --warn: #b45309; --bad: #b91c1c; --chip: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --panel: #1a1f26; --text: #e6e9ee; --muted: #94a0b0; --border: #2b323c;
+      --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --chip: #232a33; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 16px 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  main { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .feeds { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+  label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  input, select, button { font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+  button { cursor: pointer; background: var(--chip); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+  .row > label { flex: 1; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--chip); }
+  .live { color: var(--ok); } .waiting { color: var(--warn); } .error, .stopped { color: var(--bad); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+  .stat { background: var(--chip); border-radius: 8px; padding: 8px; }
+  .stat b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; }
+  .stat span { font-size: 11px; color: var(--muted); }
+  .tc { font: 600 22px/1 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: 1px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .warnline { color: var(--warn); font-size: 12px; min-height: 1em; }
+  .clock { font: 600 16px ui-monospace, Consolas, monospace; }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  @media (max-width: 420px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>SRT NDI Sync</h1>
+  <div class="muted">Wall clock (UTC) <span id="clock" class="clock">--:--:--.---</span></div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Sync settings</h2>
+    <div class="grid">
+      <label>On-air delay after capture (ms)
+        <input id="s-delay_ms" type="number" step="10" min="0"></label>
+      <label>Output latency (ms)
+        <input id="s-output_latency_ms" type="number" step="10" min="0"></label>
+      <label>NDI name prefix
+        <input id="s-ndi_prefix" type="text"></label>
+      <label>Output
+        <select id="s-sink"><option value="ndi">NDI</option><option value="test">Test (no output)</option></select></label>
+      <label>Decoder (blank = automatic)
+        <input id="s-decoder" type="text" placeholder="decodebin"></label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="save-settings">Save settings</button>
+      <button id="resync-all">Re-lock all feeds</button>
+      <span class="muted" id="suggest"></span>
+    </div>
+  </section>
+
+  <section class="feeds" id="feeds"></section>
+
+  <section class="panel">
+    <h2>Add a feed</h2>
+    <div class="grid" id="add-form">
+      <label>Name <input id="n-name" placeholder="Cam 5"></label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="add">Add</button>
+      <span class="warnline" id="add-msg"></span>
+    </div>
+  </section>
+</main>
+
+<template id="feed-tpl">
+  <article class="panel">
+    <div class="card-head">
+      <h2 data-f="name"></h2>
+      <span class="badge" data-f="state"></span>
+    </div>
+    <div class="muted">NDI source: <span data-f="ndi_name"></span></div>
+    <div class="row" style="margin-top:8px;align-items:center;justify-content:space-between">
+      <div><div class="muted">Camera timecode</div><div class="tc" data-f="tc">--:--:--:--</div></div>
+      <div class="muted" data-f="tcsrc"></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b data-f="arrival">–</b><span>Capture → arrival</span></div>
+      <div class="stat"><b data-f="headroom">–</b><span>Spare buffer</span></div>
+      <div class="stat"><b data-f="late">0</b><span>Late frames</span></div>
+      <div class="stat"><b data-f="fps">–</b><span>Frames/s</span></div>
+      <div class="stat"><b data-f="kbps">–</b><span>Bitrate</span></div>
+      <div class="stat"><b data-f="render">–</b><span>Capture → shown</span></div>
+    </div>
+    <div class="warnline" data-f="warn"></div>
+    <div class="grid" style="margin-top:8px">
+      <label>Name <input data-c="name"></label>
+      <label>Sync mode
+        <select data-c="mode">
+          <option value="timecode">Camera timecode</option>
+          <option value="manual">Manual (arrival time)</option>
+        </select></label>
+      <label>Trim (ms, + = later) <input data-c="trim_ms" type="number" step="1"></label>
+    </div>
+    <div class="grid srt" style="margin-top:8px"></div>
+    <div class="muted" style="margin-top:6px">Connects as: <span data-f="uri"></span></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" data-a="save">Save</button>
+      <button data-a="toggle"></button>
+      <button data-a="resync">Re-lock</button>
+      <button class="danger" data-a="remove">Remove</button>
+    </div>
+  </article>
+</template>
+
+<template id="srt-tpl">
+  <div class="srt-fields" style="display:contents">
+    <label>SRT mode
+      <select data-s="srt_mode">
+        <option value="listener">Listener (camera calls in)</option>
+        <option value="caller">Caller (connect to camera)</option>
+        <option value="rendezvous">Rendezvous (both connect)</option>
+      </select></label>
+    <label><span data-s-label="host"></span> <input data-s="host"></label>
+    <label><span data-s-label="port"></span> <input data-s="port" type="number" min="1" max="65535"></label>
+    <label data-s-wrap="local_port">Local port <input data-s="local_port" type="number" min="1" max="65535" placeholder="same as port"></label>
+    <label>SRT latency (ms) <input data-s="latency_ms" type="number" min="20" max="8000" step="10"></label>
+    <label>Passphrase <input data-s="passphrase" type="password" autocomplete="new-password"></label>
+    <label data-s-wrap="clear" class="muted" style="grid-auto-flow:column;justify-content:start;align-items:center">
+      <input data-s="clear_passphrase" type="checkbox"> Remove passphrase</label>
+  </div>
+</template>
+
+<script>
+const SRT_HELP = {
+  listener: { host: "Listen on address (optional)", hostPh: "all interfaces", port: "Listen on port" },
+  caller: { host: "Camera address", hostPh: "192.168.1.50", port: "Camera's port" },
+  rendezvous: { host: "Camera address", hostPh: "192.168.1.50", port: "Camera's port" },
+};
+
+// Insert the SRT connection fields into `box`; returns {fill(feed), read()}.
+function srtFields(box) {
+  const frag = $("#srt-tpl").content.firstElementChild.cloneNode(true);
+  box.appendChild(frag);
+  const q = (k) => frag.querySelector(`[data-s=${k}]`);
+  let passSet = false;
+  const sync = () => {
+    const m = q("srt_mode").value, h = SRT_HELP[m];
+    frag.querySelector("[data-s-label=host]").textContent = h.host;
+    frag.querySelector("[data-s-label=port]").textContent = h.port;
+    q("host").placeholder = h.hostPh;
+    frag.querySelector("[data-s-wrap=local_port]").style.display = m === "rendezvous" ? "" : "none";
+    frag.querySelector("[data-s-wrap=clear]").style.display = passSet ? "" : "none";
+    q("passphrase").placeholder = passSet ? "set (leave blank to keep)" : "none";
+  };
+  q("srt_mode").onchange = sync;
+  return {
+    fill(f) {
+      for (const k of ["srt_mode", "host", "port", "latency_ms"]) q(k).value = f[k];
+      q("local_port").value = f.local_port ?? "";
+      q("passphrase").value = "";
+      q("clear_passphrase").checked = false;
+      passSet = !!f.passphrase_set;
+      sync();
+    },
+    read() {
+      const lp = q("local_port").value;
+      return {
+        srt_mode: q("srt_mode").value, host: q("host").value.trim(),
+        port: parseInt(q("port").value, 10), latency_ms: parseInt(q("latency_ms").value, 10),
+        local_port: lp === "" ? null : parseInt(lp, 10),
+        passphrase: q("passphrase").value, clear_passphrase: q("clear_passphrase").checked,
+      };
+    },
+  };
+}
+
+async function errText(e) {
+  try { return JSON.parse(e.message).detail || e.message; } catch { return e.message; }
+}
+const $ = (s, el = document) => el.querySelector(s);
+const cards = new Map();
+let state = null;
+let offset = 0; // server clock - local clock (ms)
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+const fmt = (v, unit = " ms", d = 0) => v == null ? "–" : `${v.toFixed(d)}${unit}`;
+
+function fillSettings(s) {
+  for (const k of ["delay_ms", "output_latency_ms", "ndi_prefix", "sink", "decoder"]) {
+    const el = $("#s-" + k);
+    if (document.activeElement !== el) el.value = s[k];
+  }
+}
+
+function makeCard(f) {
+  const el = $("#feed-tpl").content.firstElementChild.cloneNode(true);
+  for (const k of ["name", "mode", "trim_ms"]) el.querySelector(`[data-c=${k}]`).value = f[k];
+  const srt = srtFields(el.querySelector(".srt"));
+  srt.fill(f);
+  const card = { el, feed: f, saveError: "" };
+  el.querySelector("[data-a=save]").onclick = async () => {
+    const body = srt.read();
+    for (const k of ["name", "mode"]) body[k] = el.querySelector(`[data-c=${k}]`).value;
+    body.trim_ms = parseFloat(el.querySelector("[data-c=trim_ms]").value) || 0;
+    try {
+      const saved = await api("PATCH", `/api/feeds/${f.id}`, body);
+      card.saveError = ""; srt.fill(saved);
+    } catch (e) { card.saveError = await errText(e); }
+    refresh();
+  };
+  el.querySelector("[data-a=toggle]").onclick = async () => {
+    await api("PATCH", `/api/feeds/${f.id}`, { enabled: !cards.get(f.id).feed.enabled }); refresh();
+  };
+  el.querySelector("[data-a=resync]").onclick = () => api("POST", `/api/feeds/${f.id}/resync`);
+  el.querySelector("[data-a=remove]").onclick = async () => {
+    el.querySelector("[data-a=remove]").textContent = "Click again to remove";
+    el.querySelector("[data-a=remove]").onclick = async () => { await api("DELETE", `/api/feeds/${f.id}`); refresh(); };
+  };
+  $("#feeds").appendChild(el);
+  return card;
+}
+
+function updateCard(card, f, settings) {
+  card.feed = f;
+  const s = f.status, q = (k) => card.el.querySelector(`[data-f=${k}]`);
+  q("name").textContent = f.name;
+  q("ndi_name").textContent = settings.sink === "ndi" ? f.ndi_name : "(test output)";
+  const st = f.enabled ? s.state : "stopped";
+  q("state").textContent = { live: "Live", waiting: "Waiting for camera", error: "Error", stopped: "Off" }[st] || st;
+  q("state").className = "badge " + st;
+  q("tc").textContent = s.last_timecode || "--:--:--:--";
+  q("tcsrc").textContent = f.mode === "manual" ? "Manual sync" :
+    s.timecode_seen ? "Locked to timecode" : (s.state === "live" ? "No timecode found" : "");
+  q("arrival").textContent = fmt(s.arrival_latency_ms);
+  q("headroom").textContent = fmt(s.headroom_ms);
+  q("late").textContent = s.late_frames;
+  q("fps").textContent = s.fps ? s.fps.toFixed(1) : "–";
+  q("kbps").textContent = s.bitrate_kbps ? (s.bitrate_kbps / 1000).toFixed(1) + " Mb/s" : "–";
+  q("render").textContent = fmt(s.capture_to_render_ms);
+  q("uri").textContent = f.uri + (f.passphrase_set ? " (encrypted)" : "");
+  let warn = card.saveError || s.error || "";
+  if (!warn && s.state === "live" && f.mode === "timecode" && !s.timecode_seen)
+    warn = "No timecode in this stream. Check NTP/timecode on the camera, or use Manual mode.";
+  else if (!warn && s.headroom_ms != null && s.headroom_ms < 20)
+    warn = "Frames are arriving too late for the delay. Increase the on-air delay.";
+  q("warn").textContent = warn;
+  card.el.querySelector("[data-a=toggle]").textContent = f.enabled ? "Turn off" : "Turn on";
+}
+
+async function refresh() {
+  try { state = await api("GET", "/api/state"); } catch { return; }
+  offset = state.clock_ns / 1e6 - Date.now();
+  fillSettings(state.settings);
+  const ids = new Set(state.feeds.map((f) => f.id));
+  for (const [id, c] of cards) if (!ids.has(id)) { c.el.remove(); cards.delete(id); }
+  for (const f of state.feeds) {
+    if (!cards.has(f.id)) cards.set(f.id, makeCard(f));
+    updateCard(cards.get(f.id), f, state.settings);
+  }
+  $("#suggest").textContent = state.suggested_delay_ms
+    ? `Suggested delay for current feeds: ${state.suggested_delay_ms} ms` : "";
+}
+
+function tick() {
+  const d = new Date(Date.now() + offset);
+  $("#clock").textContent = d.toISOString().slice(11, 23);
+  requestAnimationFrame(tick);
+}
+
+$("#save-settings").onclick = async () => {
+  const body = {};
+  for (const k of ["delay_ms", "output_latency_ms"]) body[k] = parseFloat($("#s-" + k).value);
+  for (const k of ["ndi_prefix", "sink", "decoder"]) body[k] = $("#s-" + k).value;
+  await api("PATCH", "/api/settings", body); refresh();
+};
+$("#resync-all").onclick = () => Promise.all([...cards.keys()].map((id) => api("POST", `/api/feeds/${id}/resync`)));
+const addSrt = srtFields($("#add-form"));
+const resetAdd = () => {
+  const used = new Set((state?.feeds || []).map((f) => f.port));
+  let port = 9001; while (used.has(port)) port++;
+  addSrt.fill({ srt_mode: "listener", host: "", port, latency_ms: 500, local_port: null });
+};
+resetAdd();
+$("#add").onclick = async () => {
+  const name = $("#n-name").value.trim();
+  if (!name) { $("#add-msg").textContent = "Give the feed a name."; return; }
+  try {
+    await api("POST", "/api/feeds", { name, ...addSrt.read() });
+    $("#n-name").value = ""; $("#add-msg").textContent = "";
+    await refresh(); resetAdd();
+  } catch (e) { $("#add-msg").textContent = await errText(e); }
+};
+
+refresh().then(resetAdd); setInterval(refresh, 500); tick();
+</script>
+</body>
+</html>

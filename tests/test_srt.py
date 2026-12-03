@@ -1,0 +1,53 @@
+import pytest
+
+from srtsync import srt
+from srtsync.engine import _feed_fields
+from srtsync.feed import FeedConfig
+
+
+def test_listener_uri():
+    c = FeedConfig(id="a", name="A", srt_mode="listener", port=9001)
+    assert c.uri == "srt://:9001?mode=listener&latency=500"
+
+
+def test_caller_uri_with_passphrase():
+    c = FeedConfig(id="a", name="A", srt_mode="caller", host="10.0.0.5", port=7001,
+                   latency_ms=300, passphrase="secret pass&1")
+    assert c.uri == "srt://10.0.0.5:7001?mode=caller&latency=300&passphrase=secret%20pass%261"
+    assert "passphrase" not in c.public()["uri"]
+    assert c.public()["passphrase_set"] is True
+    assert "passphrase" not in c.public()
+
+
+def test_rendezvous_uri_defaults_local_port():
+    c = FeedConfig(id="a", name="A", srt_mode="rendezvous", host="cam.local", port=5000)
+    assert c.uri == "srt://cam.local:5000?mode=rendezvous&latency=500&localport=5000"
+    c = FeedConfig(id="a", name="A", srt_mode="rendezvous", host="cam.local", port=5000, local_port=6000)
+    assert "localport=6000" in c.uri
+
+
+@pytest.mark.parametrize("kw", [
+    dict(srt_mode="caller", host=""),
+    dict(srt_mode="rendezvous", host=" "),
+    dict(srt_mode="bogus"),
+    dict(port=0),
+    dict(passphrase="short"),
+    dict(latency_ms=5),
+])
+def test_invalid(kw):
+    with pytest.raises(ValueError):
+        FeedConfig(id="a", name="A", **kw)
+
+
+def test_old_uri_config_is_migrated():
+    d = _feed_fields({"id": "a", "name": "A",
+                      "uri": "srt://192.168.1.9:9005?mode=caller&latency=250&passphrase=abcdefghijk"})
+    c = FeedConfig(**d)
+    assert (c.srt_mode, c.host, c.port, c.latency_ms, c.passphrase) == (
+        "caller", "192.168.1.9", 9005, 250, "abcdefghijk")
+    d = _feed_fields({"id": "b", "name": "B", "uri": "srt://:9002?mode=listener"})
+    assert FeedConfig(**d).srt_mode == "listener"
+
+
+def test_ipv6_host_is_bracketed():
+    assert srt.build_uri("caller", "fe80::1", 9000, None, 500, "").startswith("srt://[fe80::1]:9000?")

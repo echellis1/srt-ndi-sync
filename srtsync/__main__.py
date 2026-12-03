@@ -1,0 +1,27 @@
+import argparse
+import logging
+
+import uvicorn
+
+from .engine import Engine
+from .web import create_app
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Time-align SRT camera feeds by embedded timecode and output NDI.")
+    ap.add_argument("--config", default="config.json")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--sink", choices=["ndi", "test"], help="override output sink (test = no NDI, for checking)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    engine = Engine(args.config)
+    if args.sink:
+        engine.settings.sink = args.sink
+    uvicorn.run(create_app(engine), host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
