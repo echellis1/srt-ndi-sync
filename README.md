@@ -54,19 +54,65 @@ pip install -r requirements.txt
 ### Option B: system packages
 
 * **macOS:** `brew install gstreamer pygobject3`
-* **Linux (Debian/Ubuntu):** `apt install python3-gst-1.0 gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav`.
-  Build the NDI plugin from gst-plugins-rs (`cargo cinstall -p gst-plugin-ndi`) if your distro doesn't ship it.
+* **Linux (Debian/Ubuntu):** `sudo apt install python3-gst-1.0 gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav`,
+  then follow [NDI on Linux](#ndi-on-linux) below. Distros don't ship the NDI plugin.
 * **Windows:** the official MSVC installer (complete install), then use a Python
   version its bindings were built for, or use Option A.
 
 Then create a virtual environment with `--system-site-packages` and run
 `pip install -r requirements.txt`.
 
+### NDI on Linux
+
+Linux needs two pieces: the GStreamer NDI plugin, which you build once, and
+the NDI runtime library from the NDI SDK.
+
+**1. Build the GStreamer plugin.** Ubuntu's own Rust is usually too old (the
+plugin needs Rust 1.92+), so install Rust with [rustup](https://rustup.rs), then:
+
+```sh
+sudo apt install pkg-config curl libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+tools/install_ndi_plugin_linux.sh            # builds and installs for your user
+# only if the app will run as a different user (e.g. a system service):
+sudo install -m 0755 ~/.local/share/gstreamer-1.0/plugins/libgstndi.so \
+  "$(pkg-config --variable=pluginsdir gstreamer-1.0)/"
+```
+
+The script builds `gst-plugin-ndi` from crates.io and copies `libgstndi.so`
+into `~/.local/share/gstreamer-1.0/plugins`, which GStreamer searches
+without extra setup.
+`gst-inspect-1.0 ndisink` should then find the element.
+
+**2. Install the NDI runtime (`libndi.so.6`).** Download the *NDI SDK for
+Linux* from <https://ndi.video/for-developers/ndi-sdk/>, then:
+
+```sh
+tar xzf Install_NDI_SDK_v6_Linux.tar.gz
+sh Install_NDI_SDK_v6_Linux.sh               # accept the license; creates "NDI SDK for Linux/"
+sudo cp -P "NDI SDK for Linux/lib/x86_64-linux-gnu/"libndi.so* /usr/local/lib/
+sudo ldconfig
+```
+
+As an alternative to copying, set `NDI_RUNTIME_DIR_V6` to that `lib/...` folder
+before starting the app. On an ARM machine, use the matching `aarch64-...`
+folder.
+
+**3. Make sure vMix can discover it.** NDI on Linux announces sources over mDNS,
+so the `avahi-daemon` service must be running (`sudo apt install avahi-daemon`).
+Allow NDI through the firewall (TCP/UDP 5353 and 5959-5990 or so). If the vMix PC is on
+another subnet, add this machine's IP in NDI Access Manager on the vMix PC.
+
+Test it before starting the app. A "test" source should appear in vMix:
+
+```sh
+gst-launch-1.0 videotestsrc is-live=true ! ndisink ndi-name=test
+```
+
 ### Check the install
 
 ```sh
 gst-inspect-1.0 srtsrc
-gst-inspect-1.0 ndisink          # needs the NDI runtime installed
+gst-inspect-1.0 ndisink          # finds the plugin even before the NDI runtime is installed
 python -c "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); print(Gst.version_string())"
 ```
 
