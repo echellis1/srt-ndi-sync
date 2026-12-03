@@ -151,7 +151,7 @@ class Engine:
             new_cfg = FeedConfig(**{**asdict(feed.cfg), **changes})  # validates
             restart = any(getattr(new_cfg, k) != getattr(feed.cfg, k)
                           for k in ("srt_mode", "host", "port", "local_port", "latency_ms",
-                                    "passphrase", "name", "enabled"))
+                                    "passphrase", "stream_id", "name", "enabled"))
             mode_changed = new_cfg.mode != feed.cfg.mode
             feed.cfg = new_cfg
             self.save()

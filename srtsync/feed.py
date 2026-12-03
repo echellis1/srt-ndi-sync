@@ -50,13 +50,14 @@ class FeedConfig:
     local_port: int | None = None  # rendezvous only; defaults to port
     latency_ms: int = 500
     passphrase: str = ""
+    stream_id: str = ""  # optional SRT stream ID, e.g. for restreamers like Castr
     mode: str = "timecode"  # sync mode: "timecode" | "manual"
     trim_ms: float = 0.0
     enabled: bool = True
 
     def __post_init__(self):
         srt.validate(self.srt_mode, self.host, self.port, self.local_port,
-                     self.latency_ms, self.passphrase)
+                     self.latency_ms, self.passphrase, self.stream_id)
         if self.mode not in ("timecode", "manual"):
             raise ValueError("sync mode must be timecode or manual")
 
@@ -169,7 +170,11 @@ class Feed:
         pipe = Gst.parse_launch("srtsrc name=src ! tsdemux name=demux")
         # set the URI as a property, not in the launch string, so passphrases
         # with quotes or spaces can't break parsing
-        pipe.get_by_name("src").set_property("uri", self.cfg.uri)
+        src = pipe.get_by_name("src")
+        src.set_property("uri", self.cfg.uri)
+        if self.cfg.stream_id:
+            # set directly: stream IDs often contain #!:: , = which a URI would mangle
+            src.set_property("streamid", self.cfg.stream_id)
         pipe.get_by_name("demux").connect("pad-added", self._on_demux_pad)
         bus = pipe.get_bus()
         bus.add_signal_watch()

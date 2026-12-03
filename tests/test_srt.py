@@ -51,3 +51,17 @@ def test_old_uri_config_is_migrated():
 
 def test_ipv6_host_is_bracketed():
     assert srt.build_uri("caller", "fe80::1", 9000, None, 500, "").startswith("srt://[fe80::1]:9000?")
+
+
+def test_stream_id_is_kept_out_of_uri_and_migrated():
+    sid = "#!::r=live/abc123,m=request"
+    c = FeedConfig(id="a", name="A", srt_mode="caller", host="ingest.example", port=9998, stream_id=sid)
+    assert "streamid" not in c.uri  # passed as the srtsrc property instead
+    assert c.public()["stream_id"] == sid
+    d = _feed_fields({"id": "b", "name": "B", "uri": "srt://h:1?mode=caller&streamid=cam1"})
+    assert FeedConfig(**d).stream_id == "cam1"
+
+
+def test_stream_id_too_long():
+    with pytest.raises(ValueError):
+        FeedConfig(id="a", name="A", stream_id="x" * 513)
