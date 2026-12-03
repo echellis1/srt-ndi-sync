@@ -1,0 +1,382 @@
+"""One camera: SRT in -> read timecode -> re-time to wall clock -> NDI out.
+
+Two GStreamer pipelines per feed:
+
+  ingest:  srtsrc ! tsdemux ! h264parse ! appsink        (+ AAC audio branch)
+  output:  appsrc ! h264parse ! queue ! decode ! convert ! ndisinkcombiner ! ndisink
+
+Python sits between them. For every access unit it reads the picture-timing
+SEI timecode, works out the frame's capture time in UTC, and stamps the buffer
+with   capture_time + global_delay + trim.  The output pipeline runs on the
+system realtime clock with base_time = 0, so a buffer's PTS *is* the wall-clock
+instant it is shown. Every feed therefore shows the frame captured at time T at
+exactly T + delay, which is what lines the cameras up.
+
+Frames are held while still H.264-encoded (in the queue before the decoder), so
+a 1.5 s delay at 1080p60 costs a few MB per feed instead of hundreds.
+"""
+from __future__ import annotations
+
+import collections
+import logging
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstApp", "1.0")
+from gi.repository import GLib, Gst, GstApp  # noqa: E402
+
+from .h264sei import H264SeiParser  # noqa: E402
+from .timecode import TimecodeClock  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+MS = 1_000_000
+SEC = 1_000_000_000
+NONE = Gst.CLOCK_TIME_NONE
+
+
+@dataclass
+class FeedConfig:
+    id: str
+    name: str
+    uri: str  # e.g. srt://:9001?mode=listener&latency=500
+    mode: str = "timecode"  # "timecode" | "manual"
+    trim_ms: float = 0.0
+    enabled: bool = True
+
+
+@dataclass
+class FeedStatus:
+    state: str = "stopped"  # stopped | waiting | live | error
+    error: str = ""
+    has_audio: bool = False
+    fps: float = 0.0
+    bitrate_kbps: float = 0.0
+    last_timecode: str = ""
+    timecode_seen: bool = False
+    sei_types: list = field(default_factory=list)
+    arrival_latency_ms: float | None = None  # wall clock now - frame capture time
+    headroom_ms: float | None = None  # time a frame waits before it is shown
+    render_error_ms: float | None = None  # test sink only: shown vs. scheduled
+    capture_to_render_ms: float | None = None  # test sink only
+    late_frames: int = 0
+    resyncs: int = 0
+    frames: int = 0
+
+
+def _ema(old, new, a=0.1):
+    return new if old is None else old + a * (new - old)
+
+
+class Feed:
+    def __init__(self, cfg: FeedConfig, engine):
+        self.cfg = cfg
+        self.engine = engine
+        self.status = FeedStatus()
+        self._lock = threading.RLock()
+        self._ingest: Gst.Pipeline | None = None
+        self._output: Gst.Pipeline | None = None
+        self._vsrc = None
+        self._asrc = None
+        self._audio_caps = None
+        self._audio_pad_seen = False
+        self._parser = H264SeiParser()
+        self._tcclock = TimecodeClock()
+        self._base: int | None = None  # capture_time_ns - stream_pts
+        self._last_pts: int | None = None
+        self._restart_id = 0
+        self._bytes_window = collections.deque()
+        self._frame_times = collections.deque(maxlen=120)
+        self._capture_by_pts: dict[int, int] = {}
+        self._running = False
+
+    # ---------------------------------------------------------------- control
+    def start(self):
+        with self._lock:
+            if self._running or not self.cfg.enabled:
+                return
+            self._running = True
+            self._build_ingest()
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            self._teardown()
+            self.status.state = "stopped"
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+    def resync(self):
+        """Forget the current timing and lock again on the next frame."""
+        with self._lock:
+            self._base = None
+            self._tcclock.reset()
+            self.status.resyncs += 1
+            self.status.late_frames = 0
+
+    def ndi_name(self) -> str:
+        prefix = self.engine.settings.ndi_prefix
+        return f"{prefix} {self.cfg.name}".strip()
+
+    # --------------------------------------------------------------- pipelines
+    def _teardown(self):
+        for p in (self._ingest, self._output):
+            if p is not None:
+                p.get_bus().remove_signal_watch()
+                p.set_state(Gst.State.NULL)
+        self._ingest = self._output = None
+        self._vsrc = self._asrc = None
+        self._audio_caps = None
+        self._audio_pad_seen = False
+        self._base = None
+        self._last_pts = None
+        self._parser = H264SeiParser()
+        self._tcclock = TimecodeClock()
+        self._capture_by_pts.clear()
+
+    def _build_ingest(self):
+        desc = f'srtsrc name=src uri="{self.cfg.uri}" ! tsdemux name=demux'
+        pipe = Gst.parse_launch(desc)
+        pipe.get_by_name("demux").connect("pad-added", self._on_demux_pad)
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self._on_bus, "ingest")
+        self._ingest = pipe
+        self.status.state = "waiting"
+        self.status.error = ""
+        if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            self._fail("could not start SRT input (check the URI / port)")
+
+    def _on_demux_pad(self, demux, pad):
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        name = caps.get_structure(0).get_name()
+        if name == "video/x-h264":
+            desc = (
+                "queue max-size-time=0 max-size-bytes=0 max-size-buffers=200 ! "
+                "h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! "
+                "appsink name=vsink emit-signals=true sync=false"
+            )
+            handler = self._on_video_sample
+        elif name == "audio/mpeg":
+            desc = (
+                "queue max-size-time=0 max-size-bytes=0 max-size-buffers=200 ! "
+                "aacparse ! appsink name=asink emit-signals=true sync=false"
+            )
+            handler = self._on_audio_sample
+            self._audio_pad_seen = True
+            self.status.has_audio = True
+        else:
+            log.info("%s: ignoring stream %s", self.cfg.name, name)
+            return
+        bin_ = Gst.parse_bin_from_description(desc, True)
+        sink = bin_.get_by_name("vsink") or bin_.get_by_name("asink")
+        sink.connect("new-sample", handler)
+        self._ingest.add(bin_)
+        bin_.sync_state_with_parent()
+        pad.link(bin_.get_static_pad("sink"))
+
+    def _build_output(self, video_caps: Gst.Caps):
+        s = self.engine.settings
+        q_hold = "queue max-size-buffers=0 max-size-bytes=0 max-size-time=20000000000"
+        decode = s.decoder or "decodebin"
+        appsrc = "appsrc is-live=true format=time do-timestamp=false block=false max-bytes=0"
+        video = f"{appsrc} name=vsrc ! h264parse ! {q_hold} ! {decode} ! videoconvert ! "
+        audio = (
+            f"{appsrc} name=asrc ! aacparse ! {q_hold} ! avdec_aac ! audioconvert ! audioresample ! "
+            if self._audio_pad_seen else None
+        )
+        if s.sink == "ndi":
+            name = self.ndi_name().replace('"', "")
+            desc = f'ndisinkcombiner name=comb ! ndisink ndi-name="{name}" ' + video + "comb.video "
+            if audio:
+                desc += audio + "comb.audio"
+        else:  # "test": sinks that sync to the clock and report render timing
+            desc = video + "fakesink name=vout sync=true signal-handoffs=true qos=true "
+            if audio:
+                desc += audio + "fakesink sync=true"
+        log.info("%s output: %s", self.cfg.name, desc)
+        pipe = Gst.parse_launch(desc)
+        pipe.use_clock(self.engine.clock)
+        pipe.set_start_time(NONE)
+        pipe.set_base_time(0)  # running time == wall clock (ns since epoch)
+        pipe.set_latency(int(s.output_latency_ms * MS))
+        self._vsrc = pipe.get_by_name("vsrc")
+        self._vsrc.set_caps(video_caps)
+        self._asrc = pipe.get_by_name("asrc")
+        if self._asrc is not None and self._audio_caps is not None:
+            self._asrc.set_caps(self._audio_caps)
+        vout = pipe.get_by_name("vout")
+        if vout is not None:
+            vout.connect("handoff", self._on_rendered)
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self._on_bus, "output")
+        self._output = pipe
+        pipe.set_state(Gst.State.PLAYING)
+
+    # ---------------------------------------------------------------- samples
+    def _offset(self) -> int:
+        s = self.engine.settings
+        return self._base + int(s.delay_ms * MS) + int(self.cfg.trim_ms * MS)
+
+    def _on_video_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        now = self.engine.clock.get_time()
+        pts = buf.pts
+        if pts == NONE:
+            return Gst.FlowReturn.OK
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            sei = self._parser.parse_access_unit(bytes(info.data))
+        finally:
+            buf.unmap(info)
+
+        with self._lock:
+            st = self.status
+            self._stats(now, buf.get_size())
+            if self._parser.sps:
+                self._tcclock.set_fps(self._parser.sps.frame_rate)
+            for t in sei.payload_types:
+                if t not in st.sei_types:
+                    st.sei_types.append(t)
+
+            capture = None
+            if sei.timestamps:
+                tc = sei.timestamps[0]
+                capture = self._tcclock.to_epoch_ns(tc, now)
+                st.timecode_seen = True
+                st.last_timecode = str(tc)
+                st.arrival_latency_ms = _ema(st.arrival_latency_ms, (now - capture) / MS)
+
+            jumped = self._last_pts is not None and abs(pts - self._last_pts) > 2 * SEC
+            self._last_pts = pts
+            if self.cfg.mode == "timecode" and capture is not None:
+                new_base = capture - pts
+                if self._base is not None and abs(new_base - self._base) > 5 * MS:
+                    st.resyncs += 1
+                self._base = new_base
+            elif self._base is None or (jumped and capture is None):
+                # manual mode, or no timecode yet: anchor on arrival time
+                self._base = now - pts
+
+            target = pts + self._offset()
+            headroom = target - now
+            st.headroom_ms = _ema(st.headroom_ms, headroom / MS)
+            if headroom < 0:
+                st.late_frames += 1
+            if capture is not None and len(self._capture_by_pts) < 1000:
+                self._capture_by_pts[target] = capture
+
+            if self._output is None:
+                self._build_output(sample.get_caps())
+            st.state = "live"
+            vsrc = self._vsrc
+            shift = target - pts
+
+        out = buf.copy()
+        out.pts = target
+        if buf.dts != NONE:
+            out.dts = buf.dts + shift
+        vsrc.emit("push-buffer", out)
+        return Gst.FlowReturn.OK
+
+    def _on_audio_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        with self._lock:
+            if self._audio_caps is None:
+                self._audio_caps = sample.get_caps()
+                if self._asrc is not None:
+                    self._asrc.set_caps(self._audio_caps)
+            if self._base is None or self._asrc is None:
+                return Gst.FlowReturn.OK
+            buf = sample.get_buffer()
+            if buf.pts == NONE:
+                return Gst.FlowReturn.OK
+            shift = self._offset()
+            asrc = self._asrc
+        out = buf.copy()
+        out.pts = buf.pts + shift
+        if buf.dts != NONE:
+            out.dts = buf.dts + shift
+        asrc.emit("push-buffer", out)
+        return Gst.FlowReturn.OK
+
+    def _on_rendered(self, sink, buf, pad):
+        now = self.engine.clock.get_time()
+        lat = int(self.engine.settings.output_latency_ms * MS)
+        with self._lock:
+            st = self.status
+            st.render_error_ms = _ema(st.render_error_ms, (now - buf.pts - lat) / MS)
+            capture = self._capture_by_pts.pop(buf.pts, None)
+            if capture is not None:
+                st.capture_to_render_ms = _ema(st.capture_to_render_ms, (now - capture) / MS)
+            if len(self._capture_by_pts) > 600:
+                for k in sorted(self._capture_by_pts)[:300]:
+                    del self._capture_by_pts[k]
+
+    def _stats(self, now, size):
+        st = self.status
+        st.frames += 1
+        self._frame_times.append(now)
+        self._bytes_window.append((now, size))
+        while self._bytes_window and now - self._bytes_window[0][0] > SEC:
+            self._bytes_window.popleft()
+        st.bitrate_kbps = sum(b for _, b in self._bytes_window) * 8 / 1000
+        if len(self._frame_times) > 1:
+            span = self._frame_times[-1] - self._frame_times[0]
+            if span > 0:
+                st.fps = (len(self._frame_times) - 1) * SEC / span
+
+    # -------------------------------------------------------------------- bus
+    def _on_bus(self, bus, msg, which):
+        t = msg.type
+        if t == Gst.MessageType.ERROR:
+            err, dbg = msg.parse_error()
+            log.warning("%s %s error: %s (%s)", self.cfg.name, which, err.message, dbg)
+            self._fail(err.message)
+        elif t == Gst.MessageType.EOS:
+            log.info("%s %s: end of stream", self.cfg.name, which)
+            self._fail("stream ended")
+        elif t == Gst.MessageType.WARNING:
+            w, _ = msg.parse_warning()
+            log.info("%s %s warning: %s", self.cfg.name, which, w.message)
+
+    def _fail(self, message: str):
+        with self._lock:
+            self.status.state = "error"
+            self.status.error = message
+            if not self._running:
+                return
+            self._restart_id += 1
+            rid = self._restart_id
+        # tear down & retry from the main loop, not from a streaming thread
+        GLib.idle_add(self._schedule_retry, rid)
+
+    def _schedule_retry(self, rid):
+        GLib.timeout_add(1500, self._retry, rid)
+        return False
+
+    def _retry(self, rid):
+        with self._lock:
+            if not self._running or rid != self._restart_id:
+                return False
+            self._teardown()
+            self._build_ingest()
+        return False
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {**asdict(self.cfg), "ndi_name": self.ndi_name(), "status": asdict(self.status)}
