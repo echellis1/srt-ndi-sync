@@ -77,10 +77,21 @@ python -m srtsync                # admin page at http://<this-computer>:8080
 python -m srtsync --sink test    # no NDI output, for checking sync without vMix
 ```
 
-The first run creates four feeds that listen on SRT ports 9001 to 9004. Point
-each camera's SRT streaming (caller mode) at `<this-computer>:9001` and so on, or
-change the addresses on the admin page. In vMix, add each **SYNC Cam N**
-NDI source.
+The first run creates four feeds that listen on SRT ports 9001 to 9004. In vMix,
+add each **SYNC Cam N** NDI source.
+
+Each feed has its own SRT mode, set on the admin page:
+
+| SRT mode | Use when | Camera side |
+| --- | --- | --- |
+| Listener | The camera can reach this computer (same network, or a forwarded port). | Caller, pointed at `<this-computer>:<port>` |
+| Caller | This computer can reach the camera. | Listener on the port you enter |
+| Rendezvous | Both sides are behind firewalls/NAT and each can reach the other's public address. | Rendezvous, with the ports swapped (its local port = your "camera's port") |
+
+Each feed also has its own SRT latency (the retransmission buffer, typically 3
+to 4 times the round trip) and an optional passphrase (10 to 79 characters, and
+it must match the camera). Passphrases are saved in `config.json` on this
+computer and never sent back to the browser.
 
 Hardware decoding is automatic. GStreamer picks VideoToolbox on macOS, the GPU
 decoder (NVIDIA, Intel or AMD) on Windows, and VA-API or NVIDIA on Linux. To

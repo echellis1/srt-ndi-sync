@@ -13,6 +13,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
+from . import srt  # noqa: E402
 from .feed import Feed, FeedConfig  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ class Settings:
 
 
 DEFAULT_FEEDS = [
-    FeedConfig(id=f"cam{i}", name=f"Cam {i}", uri=f"srt://:{9000 + i}?mode=listener&latency=500")
+    FeedConfig(id=f"cam{i}", name=f"Cam {i}", srt_mode="listener", port=9000 + i)
     for i in range(1, 5)
 ]
 
@@ -36,6 +37,22 @@ DEFAULT_FEEDS = [
 def _pick(cls, data: dict) -> dict:
     names = {f.name for f in fields(cls)}
     return {k: v for k, v in data.items() if k in names}
+
+
+def _feed_fields(data: dict) -> dict:
+    """Accept configs saved before SRT settings were split out of `uri`."""
+    data = dict(data)
+    if "uri" in data and "srt_mode" not in data:
+        data.update(srt.parse_uri(data["uri"]))
+    data = _pick(FeedConfig, data)
+    for k in ("port", "latency_ms"):
+        if k in data:
+            data[k] = int(data[k])
+    if data.get("local_port") in ("", None):
+        data["local_port"] = None
+    elif "local_port" in data:
+        data["local_port"] = int(data["local_port"])
+    return data
 
 
 class Engine:
@@ -69,7 +86,7 @@ class Engine:
             with open(self.config_path) as fh:
                 data = json.load(fh)
             self.settings = Settings(**_pick(Settings, data.get("settings", {})))
-            cfgs = [FeedConfig(**_pick(FeedConfig, f)) for f in data.get("feeds", [])]
+            cfgs = [FeedConfig(**_feed_fields(f)) for f in data.get("feeds", [])]
         for c in cfgs:
             self.feeds[c.id] = Feed(c, self)
 
@@ -112,7 +129,7 @@ class Engine:
 
     def add_feed(self, data: dict) -> dict:
         with self._lock:
-            data = _pick(FeedConfig, data)
+            data = _feed_fields(data)
             data.setdefault("id", uuid.uuid4().hex[:8])
             if data["id"] in self.feeds:
                 raise ValueError("feed id already exists")
@@ -125,13 +142,18 @@ class Engine:
     def update_feed(self, feed_id: str, changes: dict) -> dict:
         with self._lock:
             feed = self.feeds[feed_id]
-            changes = _pick(FeedConfig, changes)
+            clear_pass = bool(changes.get("clear_passphrase"))
+            changes = _feed_fields(changes)
             changes.pop("id", None)
-            restart = any(k in changes and changes[k] != getattr(feed.cfg, k)
-                          for k in ("uri", "name", "enabled"))
-            mode_changed = "mode" in changes and changes["mode"] != feed.cfg.mode
-            for k, v in changes.items():
-                setattr(feed.cfg, k, v)
+            # blank passphrase field on the admin page means "keep the current one"
+            if changes.get("passphrase") == "" and not clear_pass:
+                changes.pop("passphrase")
+            new_cfg = FeedConfig(**{**asdict(feed.cfg), **changes})  # validates
+            restart = any(getattr(new_cfg, k) != getattr(feed.cfg, k)
+                          for k in ("srt_mode", "host", "port", "local_port", "latency_ms",
+                                    "passphrase", "name", "enabled"))
+            mode_changed = new_cfg.mode != feed.cfg.mode
+            feed.cfg = new_cfg
             self.save()
         if restart:
             feed.restart()

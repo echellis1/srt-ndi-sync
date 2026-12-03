@@ -46,7 +46,10 @@ def create_app(engine: Engine) -> FastAPI:
     def update_feed(feed_id: str, changes: dict):
         if feed_id not in engine.feeds:
             raise HTTPException(404)
-        return engine.update_feed(feed_id, changes)
+        try:
+            return engine.update_feed(feed_id, changes)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, str(e))
 
     @app.delete("/api/feeds/{feed_id}")
     def remove_feed(feed_id: str):

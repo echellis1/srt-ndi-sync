@@ -29,6 +29,7 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
 from gi.repository import GLib, Gst, GstApp  # noqa: E402
 
+from . import srt  # noqa: E402
 from .h264sei import H264SeiParser  # noqa: E402
 from .timecode import TimecodeClock  # noqa: E402
 
@@ -43,10 +44,34 @@ NONE = Gst.CLOCK_TIME_NONE
 class FeedConfig:
     id: str
     name: str
-    uri: str  # e.g. srt://:9001?mode=listener&latency=500
-    mode: str = "timecode"  # "timecode" | "manual"
+    srt_mode: str = "listener"  # "listener" | "caller" | "rendezvous"
+    host: str = ""  # caller/rendezvous: camera address; listener: optional bind address
+    port: int = 9001  # listener: port to listen on; caller/rendezvous: camera's port
+    local_port: int | None = None  # rendezvous only; defaults to port
+    latency_ms: int = 500
+    passphrase: str = ""
+    mode: str = "timecode"  # sync mode: "timecode" | "manual"
     trim_ms: float = 0.0
     enabled: bool = True
+
+    def __post_init__(self):
+        srt.validate(self.srt_mode, self.host, self.port, self.local_port,
+                     self.latency_ms, self.passphrase)
+        if self.mode not in ("timecode", "manual"):
+            raise ValueError("sync mode must be timecode or manual")
+
+    @property
+    def uri(self) -> str:
+        return srt.build_uri(self.srt_mode, self.host, self.port, self.local_port,
+                             self.latency_ms, self.passphrase)
+
+    def public(self) -> dict:
+        """Config as shown to the admin page: passphrase is never sent back."""
+        d = asdict(self)
+        d["passphrase_set"] = bool(d.pop("passphrase"))
+        d["uri"] = srt.build_uri(self.srt_mode, self.host, self.port, self.local_port,
+                                 self.latency_ms, "")
+        return d
 
 
 @dataclass
@@ -141,8 +166,10 @@ class Feed:
         self._capture_by_pts.clear()
 
     def _build_ingest(self):
-        desc = f'srtsrc name=src uri="{self.cfg.uri}" ! tsdemux name=demux'
-        pipe = Gst.parse_launch(desc)
+        pipe = Gst.parse_launch("srtsrc name=src ! tsdemux name=demux")
+        # set the URI as a property, not in the launch string, so passphrases
+        # with quotes or spaces can't break parsing
+        pipe.get_by_name("src").set_property("uri", self.cfg.uri)
         pipe.get_by_name("demux").connect("pad-added", self._on_demux_pad)
         bus = pipe.get_bus()
         bus.add_signal_watch()
@@ -379,4 +406,4 @@ class Feed:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {**asdict(self.cfg), "ndi_name": self.ndi_name(), "status": asdict(self.status)}
+            return {**self.cfg.public(), "ndi_name": self.ndi_name(), "status": asdict(self.status)}
