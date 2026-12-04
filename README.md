@@ -66,7 +66,14 @@ installed, the app finds that copy on its own.
 
 ### Windows
 
-The same pip wheels work on Windows:
+**Portable app (easiest).** Download `SrtSync-windows-x64.zip` from the
+repository's Releases page, or from the *Windows package* workflow run's
+artifacts on GitHub Actions. Unzip it and double-click `SrtSync.exe`. It includes
+Python and GStreamer (with the SRT and NDI plugins). You only need NDI Tools
+installed for the NDI runtime. To build the zip yourself, run
+`packaging\windows\build.ps1` with Python 3.12.
+
+**From source.** The same pip wheels work on Windows:
 
 ```bat
 py -3.12 -m venv .venv
