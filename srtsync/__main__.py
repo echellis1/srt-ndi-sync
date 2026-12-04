@@ -17,6 +17,10 @@ def main():
     args = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from .gstenv import find_ndi_runtime
+    ndi = find_ndi_runtime()
+    logging.getLogger("srtsync").info(
+        "NDI runtime: %s", ndi or "not found (NDI output will fail; see README)")
     engine = Engine(args.config)
     if args.sink:
         engine.settings.sink = args.sink

@@ -17,6 +17,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import srtsync.gstenv  # noqa: E402,F401  (sets up GStreamer paths before gi)
 import gi  # noqa: E402
 
 gi.require_version("Gst", "1.0")

@@ -8,7 +8,8 @@ import threading
 import uuid
 from dataclasses import asdict, dataclass, fields
 
-import gi
+from . import gstenv  # noqa: F401  (must run before gi)
+import gi  # noqa: E402
 
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
