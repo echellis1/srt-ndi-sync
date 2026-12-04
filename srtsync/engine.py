@@ -26,6 +26,7 @@ class Settings:
     output_latency_ms: float = 100.0  # fixed pipeline latency, same for every feed
     ndi_prefix: str = "SYNC"
     sink: str = "ndi"  # "ndi" | "test"
+    preview_fps: float = 4.0  # admin-page thumbnails per second per feed; 0 = off
     decoder: str = ""  # "" = decodebin (picks VideoToolbox on macOS); or e.g. "vtdec_hw"
 
 
@@ -129,7 +130,7 @@ class Engine:
             self.settings = Settings(**{**old, **_pick(Settings, changes)})
             needs_restart = any(
                 old[k] != getattr(self.settings, k)
-                for k in ("sink", "decoder", "ndi_prefix", "output_latency_ms")
+                for k in ("sink", "decoder", "ndi_prefix", "output_latency_ms", "preview_fps")
             )
             self.save()
         if needs_restart:
