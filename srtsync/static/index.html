@@ -39,6 +39,11 @@
   .stat { background: var(--chip); border-radius: 8px; padding: 8px; }
   .stat b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; }
   .stat span { font-size: 11px; color: var(--muted); }
+  .stat.wide { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .stat small { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .codecs { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .codec { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; color: #fff; }
+  .codec.v { background: #2563eb; } .codec.a { background: #db2777; }
   .tc { font: 600 22px/1 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: 1px; }
   .muted { color: var(--muted); font-size: 12px; }
   .warnline { color: var(--warn); font-size: 12px; min-height: 1em; }
@@ -113,8 +118,12 @@
       <div class="stat"><b data-f="headroom">–</b><span>Spare buffer</span></div>
       <div class="stat"><b data-f="late">0</b><span>Late frames</span></div>
       <div class="stat"><b data-f="fps">–</b><span>Frames/s</span></div>
-      <div class="stat"><b data-f="kbps">–</b><span>Bitrate</span></div>
+      <div class="stat"><b data-f="kbps">–</b><span data-f="kbps_label">Bitrate</span></div>
       <div class="stat"><b data-f="render">–</b><span>Capture → shown</span></div>
+      <div class="stat wide">
+        <div><b data-f="format">–</b><span>Format</span></div>
+        <div class="codecs" data-f="codecs"></div>
+      </div>
     </div>
     <div class="warnline" data-f="warn"></div>
     <div class="grid" style="margin-top:8px">
@@ -279,6 +288,20 @@ function updateCard(card, f, settings) {
   q("late").textContent = s.late_frames + (s.output_late_frames ? ` (+${s.output_late_frames} at output)` : "");
   q("fps").textContent = s.fps ? s.fps.toFixed(1) : "–";
   q("kbps").textContent = s.bitrate_kbps ? (s.bitrate_kbps / 1000).toFixed(1) + " Mb/s" : "–";
+  q("kbps_label").textContent = s.audio_kbps ? `Bitrate · audio ${Math.round(s.audio_kbps)} kb/s` : "Bitrate";
+  const fpsTxt = s.nominal_fps ? `${+s.nominal_fps.toFixed(2)}${s.interlaced ? "i" : "p"}` : "";
+  const fmtEl = q("format");
+  fmtEl.textContent = s.width ? `${s.width} × ${s.height} ` : "–";
+  if (fpsTxt) { const sm = document.createElement("small"); sm.textContent = fpsTxt; fmtEl.append(sm); }
+  const audio = s.audio_codec ? [s.audio_codec, s.audio_rate ? `${+(s.audio_rate / 1000).toFixed(1)} kHz` : "",
+    s.audio_channels === 1 ? "mono" : s.audio_channels === 2 ? "stereo" : s.audio_channels ? `${s.audio_channels} ch` : ""]
+    .filter(Boolean).join(" ") : "";
+  const codecs = q("codecs");
+  codecs.replaceChildren();
+  for (const [txt, cls] of [[s.video_codec, "v"], [audio, "a"]]) {
+    if (!txt) continue;
+    const b = document.createElement("span"); b.className = "codec " + cls; b.textContent = txt; codecs.append(b);
+  }
   q("render").textContent = fmt(s.capture_to_render_ms);
   q("uri").textContent = f.uri + (f.stream_id ? `, stream ID "${f.stream_id}"` : "")
     + (f.passphrase_set ? " (encrypted)" : "");
