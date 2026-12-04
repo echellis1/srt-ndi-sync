@@ -93,6 +93,7 @@ class FeedStatus:
     headroom_ms: float | None = None  # time a frame waits before it is shown
     render_error_ms: float | None = None  # output: reached the sink vs. scheduled (negative = early)
     capture_to_render_ms: float | None = None  # capture -> shown (NDI: when ndisink sends it)
+    output_latency_ms: float | None = None  # in use on this feed's output (>= the setting)
     output_late_frames: int = 0  # frames that reached the output sink after their slot
     problem: str = ""  # last connection problem, in plain words (kept until live)
     problem_detail: str = ""  # the raw GStreamer/SRT message
@@ -223,6 +224,7 @@ class Feed:
         self._last_pts: int | None = None
         self._restart_id = 0
         self._bytes_window = collections.deque()
+        self._extra_lat = 0  # ns the output pipeline needs beyond the Output latency setting
         self._audio_bytes = collections.deque()
         self._vcaps_str = ""
         self._frame_times = collections.deque(maxlen=120)
@@ -377,6 +379,8 @@ class Feed:
         pipe.set_start_time(NONE)
         pipe.set_base_time(0)  # running time == wall clock (ns since epoch)
         pipe.set_latency(int(s.output_latency_ms * MS))
+        self._extra_lat = 0
+        self.status.output_latency_ms = s.output_latency_ms
         self._vsrc = pipe.get_by_name("vsrc")
         self._vsrc.set_caps(video_caps)
         self._asrc = pipe.get_by_name("asrc")
@@ -403,7 +407,12 @@ class Feed:
     # ---------------------------------------------------------------- samples
     def _offset(self) -> int:
         s = self.engine.settings
-        return self._base + int(s.delay_ms * MS) + int(self.cfg.trim_ms * MS)
+        # If the output chain needs more than the Output latency setting, its
+        # pipeline runs with the higher latency and frames are stamped that much
+        # earlier, so they still go out at capture + delay + Output latency and
+        # stay in sync with the other feeds.
+        return (self._base + int(s.delay_ms * MS) + int(self.cfg.trim_ms * MS)
+                - self._extra_lat)
 
     def _on_video_sample(self, sink):
         sample = sink.emit("pull-sample")
@@ -548,7 +557,7 @@ class Feed:
         self._record_shown(buf.pts, self.engine.clock.get_time())
 
     def _record_shown(self, pts: int, now: int, held_by_sink: bool = False):
-        lat = int(self.engine.settings.output_latency_ms * MS)
+        lat = int(self.engine.settings.output_latency_ms * MS) + self._extra_lat
         slot = pts + lat
         with self._lock:
             st = self.status
@@ -586,8 +595,13 @@ class Feed:
         elif t == Gst.MessageType.EOS:
             log.info("%s %s: end of stream", self.cfg.name, which)
             self._fail("stream ended")
+        elif t == Gst.MessageType.LATENCY and which == "output":
+            self._fit_output_latency()
         elif t == Gst.MessageType.WARNING:
             w, dbg = msg.parse_warning()
+            if which == "output" and dbg and "Configured latency is lower than detected" in dbg:
+                self._fit_output_latency()  # handled: raise this feed's pipeline latency
+                return
             text = w.message
             if which != "ingest" and dbg:
                 # GStreamer's short text ("clock problem.") says little on its own;
@@ -598,6 +612,36 @@ class Feed:
                 else:
                     text += f" ({dbg})"
             self._note_problem(text, which)
+
+    def _fit_output_latency(self):
+        """Give the output pipeline at least the latency its elements report.
+
+        The NDI combiner holds a frame or two and decoders add their own delay, so
+        the chain can need more than the Output latency setting (e.g. 120 ms at
+        29.97 fps). Run this pipeline with what it needs and stamp frames that much
+        earlier (see _offset), which keeps every feed's output time the same.
+        """
+        pipe = self._output
+        if pipe is None:
+            return
+        q = Gst.Query.new_latency()
+        if not pipe.query(q):
+            return
+        _live, min_lat, _max = q.parse_latency()
+        configured = int(self.engine.settings.output_latency_ms * MS)
+        with self._lock:
+            current = configured + self._extra_lat
+            if min_lat <= current:
+                pipe.recalculate_latency()
+                return
+            step = 10 * MS
+            need = -(-(min_lat + step) // step) * step  # detected + margin, rounded up to 10 ms
+            self._extra_lat = need - configured
+            self.status.output_latency_ms = need / MS
+        log.info("%s output: chain needs %.0f ms; running it at %.0f ms (Output latency "
+                 "setting %.0f ms is kept by stamping frames earlier)",
+                 self.cfg.name, min_lat / MS, need / MS, configured / MS)
+        pipe.set_latency(need)
 
     def _note_problem(self, message: str, which: str = "ingest"):
         """Keep the latest connection problem for the admin page; log each kind once per 10 s."""
