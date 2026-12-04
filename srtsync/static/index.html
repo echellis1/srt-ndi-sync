@@ -274,6 +274,8 @@ function updateCard(card, f, settings) {
   const s = f.status, q = (k) => card.el.querySelector(`[data-f=${k}]`);
   q("name").textContent = f.name;
   q("ndi_name").textContent = settings.sink === "ndi" ? f.ndi_name : "(test output)";
+  if (f.status.output_latency_ms > settings.output_latency_ms)
+    q("ndi_name").textContent += ` · output chain needs ${Math.round(f.status.output_latency_ms)} ms (compensated)`;
   const st = f.enabled ? s.state : "stopped";
   q("state").textContent = { live: "Live", waiting: "Waiting for camera", error: "Error", stopped: "Off" }[st] || st;
   q("state").className = "badge " + st;

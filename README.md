@@ -201,6 +201,7 @@ computer and the vMix PC on wired gigabit.
 | Spare buffer | How long a frame waits before going out. If this nears 0, raise the on-air delay. |
 | Late frames | Frames that arrived after their slot and were dropped. "+N at output" counts frames that reached the NDI sender after their slot; if that climbs, raise Output latency. |
 | Capture → shown | When the frame went out (on NDI, when it was handed to the NDI sender). Should be identical on every feed: on-air delay + output latency. |
+| Output chain needs N ms | Shown next to the NDI source name when a feed's decode + NDI chain needs more than the Output latency setting (the NDI combiner holds one or two frames). The app runs that feed's output with the extra latency and stamps its frames earlier, so sync and the total delay don't change. |
 | Preview | A small picture of the synced output (320 px, 4 frames/s by default; set "Preview frames/s" to 0 to turn it off). |
 
 ## Status
