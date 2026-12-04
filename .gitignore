@@ -5,3 +5,5 @@ config.json
 config.json.tmp
 *.ts
 .pytest_cache/
+dist/
+build/

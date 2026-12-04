@@ -14,6 +14,7 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--sink", choices=["ndi", "test"], help="override output sink (test = no NDI, for checking)")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--open", action="store_true", help="open the admin page in a browser once running")
     args = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -24,6 +25,12 @@ def main():
     engine = Engine(args.config)
     if args.sink:
         engine.settings.sink = args.sink
+    if args.open:
+        import threading
+        import webbrowser
+        url = f"http://localhost:{args.port}"
+        threading.Timer(1.5, webbrowser.open, (url,)).start()
+    logging.getLogger("srtsync").info("Admin page: http://localhost:%d (Ctrl+C to stop)", args.port)
     uvicorn.run(create_app(engine), host=args.host, port=args.port, log_level="warning")
 
 
