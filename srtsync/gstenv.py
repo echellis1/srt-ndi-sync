@@ -44,7 +44,26 @@ elif sys.platform == "win32":
                  _pf / "NDI" / "NDI 6 SDK" / "Bin" / "x64"]
 else:
     _NDI_LIB = "libndi.so.6"
-    _NDI_DIRS = [APP_DATA / "ndi"]  # system locations are found by the loader itself
+    _NDI_DIRS = [APP_DATA / "ndi", Path("/usr/local/lib"), Path("/usr/lib"),
+                 Path("/usr/local/lib64"), Path("/usr/lib64"),
+                 Path("/usr/lib/x86_64-linux-gnu"), Path("/usr/lib/aarch64-linux-gnu"),
+                 Path("/opt/ndi/lib")]
+
+
+def _ldconfig_dir(name: str) -> Path | None:
+    """Folder the dynamic loader would load `name` from, per `ldconfig -p`."""
+    import subprocess
+    for exe in ("ldconfig", "/sbin/ldconfig", "/usr/sbin/ldconfig"):
+        try:
+            out = subprocess.run([exe, "-p"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith(name + " ") and "=>" in line:
+                return Path(line.split("=>", 1)[1].strip()).parent
+        return None
+    return None
 
 
 def find_ndi_runtime() -> Path | None:
@@ -54,6 +73,8 @@ def find_ndi_runtime() -> Path | None:
     for d in _NDI_DIRS:
         if (d / _NDI_LIB).exists():
             return d
+    if sys.platform.startswith("linux"):
+        return _ldconfig_dir(_NDI_LIB)
     return None
 
 
