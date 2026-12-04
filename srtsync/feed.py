@@ -126,6 +126,30 @@ def explain_srt_problem(message: str, cfg: "FeedConfig") -> str:
     return message
 
 
+_COPY_FLAGS = (Gst.BufferCopyFlags.FLAGS | Gst.BufferCopyFlags.TIMESTAMPS
+               | Gst.BufferCopyFlags.META | Gst.BufferCopyFlags.MEMORY)
+
+
+def retimed(buf: Gst.Buffer, shift: int) -> Gst.Buffer:
+    """A copy of `buf` (sharing its data) with PTS/DTS moved by `shift` ns.
+
+    GStreamer 1.26+ Python bindings refuse to change timestamps on a buffer that
+    isn't writable, so make the copy writable first (a no-op if it already is).
+    Older bindings have no make_writable and don't check.
+    """
+    # copy_region with MEMORY (not DEEP) shares the data, like gst_buffer_copy();
+    # Python's buf.copy() can hand back the same buffer instead of a new one.
+    out = buf.copy_region(_COPY_FLAGS, 0, buf.get_size())
+    make_writable = getattr(out, "make_writable", None)
+    if make_writable is not None:
+        make_writable()
+    if buf.pts != NONE:
+        out.pts = buf.pts + shift
+    if buf.dts != NONE:
+        out.dts = buf.dts + shift
+    return out
+
+
 def _dur(ms: float) -> str:
     s = abs(ms) / 1000
     if s < 1:
@@ -394,10 +418,7 @@ class Feed:
             vsrc = self._vsrc
             shift = target - pts
 
-        out = buf.copy()
-        out.pts = target
-        if buf.dts != NONE:
-            out.dts = buf.dts + shift
+        out = retimed(buf, shift)
         vsrc.emit("push-buffer", out)
         return Gst.FlowReturn.OK
 
@@ -431,10 +452,7 @@ class Feed:
                 return Gst.FlowReturn.OK
             shift = self._offset()
             asrc = self._asrc
-        out = buf.copy()
-        out.pts = buf.pts + shift
-        if buf.dts != NONE:
-            out.dts = buf.dts + shift
+        out = retimed(buf, shift)
         asrc.emit("push-buffer", out)
         return Gst.FlowReturn.OK
 
