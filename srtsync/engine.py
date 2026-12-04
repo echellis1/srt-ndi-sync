@@ -160,7 +160,7 @@ class Engine:
             restart = any(getattr(new_cfg, k) != getattr(feed.cfg, k)
                           for k in ("srt_mode", "host", "port", "local_port", "latency_ms",
                                     "passphrase", "stream_id", "name", "enabled"))
-            mode_changed = new_cfg.mode != feed.cfg.mode
+            mode_changed = (new_cfg.mode != feed.cfg.mode or new_cfg.tc_zone != feed.cfg.tc_zone)
             feed.cfg = new_cfg
             self.save()
         if restart:

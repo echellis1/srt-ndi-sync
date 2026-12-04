@@ -1,6 +1,8 @@
 """Turn per-frame time-of-day timecode into absolute wall-clock nanoseconds."""
 from __future__ import annotations
 
+import time
+
 from .h264sei import ClockTimestamp
 
 NS = 1_000_000_000
@@ -12,15 +14,20 @@ class TimecodeClock:
     """Maps HH:MM:SS:FF timecode to UTC epoch nanoseconds.
 
     * Timecode has no date, so we pick the day that puts it closest to "now".
-    * JVC says the timecode is UTC, but if a camera is set to local time we
-      detect the whole-zone offset (multiple of 15 min) once and remove it.
+    * The timecode's time zone is `zone`: "utc", "local" (this computer's zone),
+      or "auto", which detects the whole-zone offset (multiple of 15 min) from
+      the first frame. Auto needs the camera clock within 7.5 min of ours.
+    * Drop-frame timecode (29.97/59.94) is labelled at the nominal integer rate,
+      so frames are divided by round(rate), which tracks real time closely.
     * At 60p some cameras count frames 0-29 twice; we detect that and advance
       the second frame by one frame period.
     """
 
-    def __init__(self, nominal_fps: float = 60.0, utc_correction: bool = True):
+    ZONES = ("auto", "utc", "local")
+
+    def __init__(self, nominal_fps: float = 60.0, zone: str = "auto"):
         self.nominal_fps = nominal_fps
-        self.utc_correction = utc_correction
+        self.zone = zone if zone in self.ZONES else "auto"
         self.zone_offset_ns: int | None = None
         self._max_frames_seen = 0
         self._frames_observed = 0
@@ -50,14 +57,19 @@ class TimecodeClock:
         self._last_key = key
 
         tod_ns = (tc.hours * 3600 + tc.minutes * 60 + tc.seconds) * NS
-        tod_ns += int(tc.frames * NS / rate)
+        tod_ns += int(tc.frames * NS / max(1, round(rate)))
         if rate < self.nominal_fps:
             tod_ns += int(self._repeat * NS / self.nominal_fps)
 
-        if self.utc_correction:
-            if self.zone_offset_ns is None:
+        if self.zone_offset_ns is None:
+            if self.zone == "utc":
+                self.zone_offset_ns = 0
+            elif self.zone == "local":
+                # local -> UTC: subtract this computer's UTC offset (DST-aware)
+                self.zone_offset_ns = -time.localtime(now_ns // NS).tm_gmtoff * NS
+            else:
                 self.zone_offset_ns = self._estimate_zone(tod_ns, now_ns)
-            tod_ns = (tod_ns + self.zone_offset_ns) % DAY_NS
+        tod_ns = (tod_ns + self.zone_offset_ns) % DAY_NS
 
         day0 = (now_ns // DAY_NS) * DAY_NS
         candidates = (day0 - DAY_NS + tod_ns, day0 + tod_ns, day0 + DAY_NS + tod_ns)
