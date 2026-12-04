@@ -509,8 +509,17 @@ class Feed:
             log.info("%s %s: end of stream", self.cfg.name, which)
             self._fail("stream ended")
         elif t == Gst.MessageType.WARNING:
-            w, _ = msg.parse_warning()
-            self._note_problem(w.message, which)
+            w, dbg = msg.parse_warning()
+            text = w.message
+            if which != "ingest" and dbg:
+                # GStreamer's short text ("clock problem.") says little on its own;
+                # the detail names the element and the actual issue.
+                if "Impossible to configure latency" in dbg:
+                    text += (" Startup latency check failed (harmless if video is flowing): "
+                             + dbg.rsplit("):", 1)[-1].strip())
+                else:
+                    text += f" ({dbg})"
+            self._note_problem(text, which)
 
     def _note_problem(self, message: str, which: str = "ingest"):
         """Keep the latest connection problem for the admin page; log each kind once per 10 s."""
