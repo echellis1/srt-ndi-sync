@@ -276,7 +276,7 @@ function updateCard(card, f, settings) {
     s.timecode_seen ? "Locked to timecode" + zone : (s.state === "live" ? "No timecode found" : "");
   q("arrival").textContent = fmt(s.arrival_latency_ms);
   q("headroom").textContent = fmt(s.headroom_ms);
-  q("late").textContent = s.late_frames;
+  q("late").textContent = s.late_frames + (s.output_late_frames ? ` (+${s.output_late_frames} at output)` : "");
   q("fps").textContent = s.fps ? s.fps.toFixed(1) : "–";
   q("kbps").textContent = s.bitrate_kbps ? (s.bitrate_kbps / 1000).toFixed(1) + " Mb/s" : "–";
   q("render").textContent = fmt(s.capture_to_render_ms);
