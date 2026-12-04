@@ -91,8 +91,9 @@ class FeedStatus:
     sei_types: list = field(default_factory=list)
     arrival_latency_ms: float | None = None  # wall clock now - frame capture time
     headroom_ms: float | None = None  # time a frame waits before it is shown
-    render_error_ms: float | None = None  # test sink only: shown vs. scheduled
-    capture_to_render_ms: float | None = None  # test sink only
+    render_error_ms: float | None = None  # output: reached the sink vs. scheduled (negative = early)
+    capture_to_render_ms: float | None = None  # capture -> shown (NDI: when ndisink sends it)
+    output_late_frames: int = 0  # frames that reached the output sink after their slot
     problem: str = ""  # last connection problem, in plain words (kept until live)
     problem_detail: str = ""  # the raw GStreamer/SRT message
     problem_at: float | None = None  # unix time
@@ -216,6 +217,7 @@ class Feed:
             self.status.clock_warning = ""
             self.status.resyncs += 1
             self.status.late_frames = 0
+            self.status.output_late_frames = 0
 
     def ndi_name(self) -> str:
         prefix = self.engine.settings.ndi_prefix
@@ -260,7 +262,8 @@ class Feed:
         old = self.status
         self.status = FeedStatus(state="waiting", problem=old.problem,
                                  problem_detail=old.problem_detail, problem_at=old.problem_at,
-                                 late_frames=old.late_frames, resyncs=old.resyncs)
+                                 late_frames=old.late_frames,
+                                 output_late_frames=old.output_late_frames, resyncs=old.resyncs)
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             self._fail("could not start SRT input (check the URI / port)")
 
@@ -318,7 +321,7 @@ class Feed:
         )
         if s.sink == "ndi":
             name = self.ndi_name().replace('"', "")
-            desc = f'ndisinkcombiner name=comb ! ndisink ndi-name="{name}" ' + video + "comb.video "
+            desc = f'ndisinkcombiner name=comb ! ndisink name=nout ndi-name="{name}" ' + video + "comb.video "
             if audio:
                 desc += audio + "comb.audio"
         else:  # "test": sinks that sync to the clock and report render timing
@@ -342,6 +345,12 @@ class Feed:
         vout = pipe.get_by_name("vout")
         if vout is not None:
             vout.connect("handoff", self._on_rendered)
+        nout = pipe.get_by_name("nout")
+        if nout is not None:
+            # ndisink has no handoff signal. Watch buffers as they reach it: a
+            # buffer that arrives early is held until its slot and sent then, so
+            # "shown" is the later of arrival and the scheduled time.
+            nout.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._on_ndi_buffer)
         bus = pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self._on_bus, "output")
@@ -472,15 +481,27 @@ class Feed:
         with self._lock:
             return self._preview
 
+    def _on_ndi_buffer(self, pad, info):
+        buf = info.get_buffer()
+        if buf is not None and buf.pts != NONE:
+            self._record_shown(buf.pts, self.engine.clock.get_time(), held_by_sink=True)
+        return Gst.PadProbeReturn.OK
+
     def _on_rendered(self, sink, buf, pad):
-        now = self.engine.clock.get_time()
+        self._record_shown(buf.pts, self.engine.clock.get_time())
+
+    def _record_shown(self, pts: int, now: int, held_by_sink: bool = False):
         lat = int(self.engine.settings.output_latency_ms * MS)
+        slot = pts + lat
         with self._lock:
             st = self.status
-            st.render_error_ms = _ema(st.render_error_ms, (now - buf.pts - lat) / MS)
-            capture = self._capture_by_pts.pop(buf.pts, None)
+            st.render_error_ms = _ema(st.render_error_ms, (now - slot) / MS)
+            if now > slot + 20 * MS:
+                st.output_late_frames += 1
+            shown = max(now, slot) if held_by_sink else now
+            capture = self._capture_by_pts.pop(pts, None)
             if capture is not None:
-                st.capture_to_render_ms = _ema(st.capture_to_render_ms, (now - capture) / MS)
+                st.capture_to_render_ms = _ema(st.capture_to_render_ms, (shown - capture) / MS)
             if len(self._capture_by_pts) > 600:
                 for k in sorted(self._capture_by_pts)[:300]:
                     del self._capture_by_pts[k]
