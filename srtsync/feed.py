@@ -100,6 +100,15 @@ class FeedStatus:
     clock_warning: str = ""
     late_frames: int = 0
     resyncs: int = 0
+    width: int = 0  # incoming video, from the stream's caps
+    height: int = 0
+    interlaced: bool = False
+    nominal_fps: float | None = None  # what the stream declares, e.g. 29.97
+    video_codec: str = ""  # "H264", "HEVC"
+    audio_codec: str = ""  # "AAC"
+    audio_rate: int = 0
+    audio_channels: int = 0
+    audio_kbps: float = 0.0
     frames: int = 0
 
 
@@ -128,6 +137,38 @@ def explain_srt_problem(message: str, cfg: "FeedConfig") -> str:
 
 _COPY_FLAGS = (Gst.BufferCopyFlags.FLAGS | Gst.BufferCopyFlags.TIMESTAMPS
                | Gst.BufferCopyFlags.META | Gst.BufferCopyFlags.MEMORY)
+
+
+_VIDEO_CODECS = {"video/x-h264": "H264", "video/x-h265": "HEVC"}
+
+
+def _read_video_caps(st: "FeedStatus", caps) -> None:
+    """Fill the incoming format readings from the parsed video caps."""
+    if caps is None or caps.get_size() == 0:
+        return
+    s = caps.get_structure(0)
+    st.video_codec = _VIDEO_CODECS.get(s.get_name(), s.get_name().split("/")[-1].upper())
+    ok, w = s.get_int("width")
+    ok2, h = s.get_int("height")
+    if ok and ok2:
+        st.width, st.height = w, h
+    ok, num, den = s.get_fraction("framerate")
+    st.nominal_fps = round(num / den, 3) if ok and num and den else None
+    st.interlaced = s.get_string("interlace-mode") not in (None, "progressive")
+
+
+def _read_audio_caps(st: "FeedStatus", caps) -> None:
+    if caps is None or caps.get_size() == 0:
+        return
+    s = caps.get_structure(0)
+    name = s.get_name()
+    ok, ver = s.get_int("mpegversion")
+    st.audio_codec = ("AAC" if name == "audio/mpeg" and ok and ver in (2, 4)
+                      else "MP3" if name == "audio/mpeg" else name.split("/")[-1].upper())
+    ok, rate = s.get_int("rate")
+    st.audio_rate = rate if ok else 0
+    ok, ch = s.get_int("channels")
+    st.audio_channels = ch if ok else 0
 
 
 def retimed(buf: Gst.Buffer, shift: int) -> Gst.Buffer:
@@ -181,6 +222,8 @@ class Feed:
         self._last_pts: int | None = None
         self._restart_id = 0
         self._bytes_window = collections.deque()
+        self._audio_bytes = collections.deque()
+        self._vcaps_str = ""
         self._frame_times = collections.deque(maxlen=120)
         self._capture_by_pts: dict[int, int] = {}
         self._running = False
@@ -370,8 +413,13 @@ class Feed:
         finally:
             buf.unmap(info)
 
+        caps = sample.get_caps()
+        caps_str = caps.to_string() if caps is not None else ""
         with self._lock:
             st = self.status
+            if caps_str != self._vcaps_str or not st.video_codec:
+                self._vcaps_str = caps_str
+                _read_video_caps(st, caps)
             self._stats(now, buf.get_size())
             if self._parser.sps:
                 self._tcclock.set_fps(self._parser.sps.frame_rate)
@@ -440,14 +488,23 @@ class Feed:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        now = self.engine.clock.get_time()
         with self._lock:
             if self._audio_caps is None:
                 self._audio_caps = sample.get_caps()
                 if self._asrc is not None:
                     self._asrc.set_caps(self._audio_caps)
+            st = self.status
+            if not st.audio_codec:
+                _read_audio_caps(st, self._audio_caps)
+            win = self._audio_bytes
+            win.append((now, buf.get_size()))
+            while win and now - win[0][0] > SEC:
+                win.popleft()
+            st.audio_kbps = sum(b for _, b in win) * 8 / 1000
             if self._base is None or self._asrc is None:
                 return Gst.FlowReturn.OK
-            buf = sample.get_buffer()
             if buf.pts == NONE:
                 return Gst.FlowReturn.OK
             shift = self._offset()
