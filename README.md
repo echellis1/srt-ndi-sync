@@ -40,27 +40,58 @@ You need GStreamer 1.24 or newer with its Python bindings, the GStreamer NDI
 plugin (`ndisink` / `ndisinkcombiner` from gst-plugins-rs), and the NDI runtime
 from <https://ndi.video>.
 
-### Option A: pip (Windows, macOS, Linux)
-
-GStreamer 1.28 and later publish wheels on PyPI:
+### macOS (no admin rights needed)
 
 ```sh
-python -m venv .venv
-. .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install gstreamer-bundle
-pip install -r requirements.txt
+tools/install_mac.sh ~/Downloads/Install_NDI_SDK_v6_Apple.pkg
+.venv/bin/python -m srtsync
 ```
 
-### Option B: system packages
+The script puts everything in your home folder and this repo:
 
-* **macOS:** `brew install gstreamer pygobject3`
-* **Linux (Debian/Ubuntu):** `sudo apt install python3-gst-1.0 gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav`,
-  then follow [NDI on Linux](#ndi-on-linux) below. Distros don't ship the NDI plugin.
-* **Windows:** the official MSVC installer (complete install), then use a Python
-  version its bindings were built for, or use Option A.
+* [uv](https://docs.astral.sh/uv/) in `~/.local/bin`, which downloads its own Python 3.12.
+* GStreamer from its official pip wheels (`gstreamer-bundle`) in `.venv`. The
+  wheels include the SRT, MPEG-TS, VideoToolbox (hardware decode) and **NDI**
+  plugins, so nothing has to be built.
+* The NDI runtime (`libndi.dylib`), unpacked from the *NDI SDK for Apple*
+  package into `~/Library/Application Support/srt-ndi-sync/ndi`. NDI requires a
+  form to download it, so get the `.pkg` from
+  <https://ndi.video/for-developers/ndi-sdk/> first. The script unpacks it
+  instead of installing it, so no password is asked. You can also run the
+  script without the `.pkg` and again later with it.
 
-Then create a virtual environment with `--system-site-packages` and run
-`pip install -r requirements.txt`.
+At the end it checks that every GStreamer element the app needs is present and
+that the NDI runtime is found. If the Mac already has NDI Tools or the NDI SDK
+installed, the app finds that copy on its own.
+
+### Windows
+
+The same pip wheels work on Windows:
+
+```bat
+py -3.12 -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python -m srtsync
+```
+
+Install the NDI runtime with NDI Tools from <https://ndi.video/tools/>. The app
+looks for it in `C:\Program Files\NDI\NDI 6 Runtime\v6`. Otherwise, set
+`NDI_RUNTIME_DIR_V6` to the folder that contains `Processing.NDI.Lib.x64.dll`.
+
+### Linux
+
+GStreamer publishes no Linux wheels, so use the distro packages (Debian/Ubuntu shown):
+
+```sh
+sudo apt install python3-gst-1.0 gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Then follow [NDI on Linux](#ndi-on-linux) below, because distros don't ship the NDI plugin.
+
+(On a Mac with admin rights, `brew install gstreamer pygobject3` plus this same
+venv recipe also works, but the macOS script above is simpler and includes NDI.)
 
 ### NDI on Linux
 
@@ -111,9 +142,9 @@ gst-launch-1.0 videotestsrc is-live=true ! ndisink ndi-name=test
 ### Check the install
 
 ```sh
-gst-inspect-1.0 srtsrc
+gst-inspect-1.0 srtsrc          # with the pip wheels: .venv/bin/gst-inspect-1.0
 gst-inspect-1.0 ndisink          # finds the plugin even before the NDI runtime is installed
-python -c "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); print(Gst.version_string())"
+.venv/bin/python -c "import srtsync.gstenv, gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); print(Gst.version_string())"
 ```
 
 ## Run

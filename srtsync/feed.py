@@ -23,7 +23,8 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 
-import gi
+from . import gstenv  # noqa: F401  (must run before gi)
+import gi  # noqa: E402
 
 gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
