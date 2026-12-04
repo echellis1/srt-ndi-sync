@@ -124,6 +124,7 @@ computer and the vMix PC on wired gigabit.
 | Spare buffer | How long a frame waits before going out. If this nears 0, raise the on-air delay. |
 | Late frames | Frames that arrived after their slot and were dropped. |
 | Capture → shown | Measured in test mode only. Should be identical on every feed. |
+| Preview | A small picture of the synced output (320 px, 4 frames/s by default; set "Preview frames/s" to 0 to turn it off). |
 
 ## Status
 

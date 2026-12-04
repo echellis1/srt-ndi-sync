@@ -159,6 +159,7 @@ class Feed:
         self._frame_times = collections.deque(maxlen=120)
         self._capture_by_pts: dict[int, int] = {}
         self._running = False
+        self._preview: tuple[bytes, float] | None = None
         self._logged: dict[str, float] = {}
 
     # ---------------------------------------------------------------- control
@@ -202,6 +203,7 @@ class Feed:
                 p.get_bus().remove_signal_watch()
                 p.set_state(Gst.State.NULL)
         self._ingest = self._output = None
+        self._preview = None
         self._vsrc = self._asrc = None
         self._audio_caps = None
         self._audio_pad_seen = False
@@ -270,7 +272,21 @@ class Feed:
         q_hold = "queue max-size-buffers=0 max-size-bytes=0 max-size-time=20000000000"
         decode = s.decoder or "decodebin"
         appsrc = "appsrc is-live=true format=time do-timestamp=false block=false max-bytes=0"
-        video = f"{appsrc} name=vsrc ! h264parse ! {q_hold} ! {decode} ! videoconvert ! "
+        video = f"{appsrc} name=vsrc ! h264parse ! {q_hold} ! {decode} ! "
+        if s.preview_fps > 0:
+            # Small JPEG thumbnails of the synced output for the admin page. The
+            # leaky queue + videorate drop frames before any scaling work, so the
+            # preview costs a few frames per second of 320 px JPEG encoding.
+            video += (
+                "tee name=vt "
+                "vt. ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 "
+                f"! videorate drop-only=true max-rate={int(s.preview_fps)} "
+                "! videoscale ! videoconvert ! video/x-raw,width=320,pixel-aspect-ratio=1/1 "
+                "! jpegenc quality=70 "
+                "! appsink name=preview sync=true max-buffers=1 drop=true emit-signals=true "
+                "vt. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+            )
+        video += "videoconvert ! "
         audio = (
             f"{appsrc} name=asrc ! aacparse ! {q_hold} ! avdec_aac ! audioconvert ! audioresample ! "
             if self._audio_pad_seen else None
@@ -295,6 +311,9 @@ class Feed:
         self._asrc = pipe.get_by_name("asrc")
         if self._asrc is not None and self._audio_caps is not None:
             self._asrc.set_caps(self._audio_caps)
+        preview = pipe.get_by_name("preview")
+        if preview is not None:
+            preview.connect("new-sample", self._on_preview)
         vout = pipe.get_by_name("vout")
         if vout is not None:
             vout.connect("handoff", self._on_rendered)
@@ -417,6 +436,22 @@ class Feed:
             out.dts = buf.dts + shift
         asrc.emit("push-buffer", out)
         return Gst.FlowReturn.OK
+
+    def _on_preview(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is not None:
+            buf = sample.get_buffer()
+            ok, info = buf.map(Gst.MapFlags.READ)
+            if ok:
+                jpeg = bytes(info.data)
+                buf.unmap(info)
+                with self._lock:
+                    self._preview = (jpeg, time.time())
+        return Gst.FlowReturn.OK
+
+    def preview(self) -> tuple[bytes, float] | None:
+        with self._lock:
+            return self._preview
 
     def _on_rendered(self, sink, buf, pad):
         now = self.engine.clock.get_time()

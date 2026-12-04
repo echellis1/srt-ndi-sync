@@ -43,6 +43,12 @@
   .muted { color: var(--muted); font-size: 12px; }
   .warnline { color: var(--warn); font-size: 12px; min-height: 1em; }
   .clock { font: 600 16px ui-monospace, Consolas, monospace; }
+  [hidden] { display: none !important; }
+  .preview { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 8px;
+    overflow: hidden; margin: -4px 0 12px; }
+  .preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .preview span { position: absolute; inset: 0; display: grid; place-items: center;
+    color: #9aa4b2; font-size: 12px; }
   .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   @media (max-width: 420px) { .stats { grid-template-columns: repeat(2, 1fr); } }
 </style>
@@ -64,6 +70,8 @@
         <input id="s-ndi_prefix" type="text"></label>
       <label>Output
         <select id="s-sink"><option value="ndi">NDI</option><option value="test">Test (no output)</option></select></label>
+      <label>Preview frames/s (0 = off)
+        <input id="s-preview_fps" type="number" step="1" min="0" max="15"></label>
       <label>Decoder (blank = automatic)
         <input id="s-decoder" type="text" placeholder="decodebin"></label>
     </div>
@@ -90,6 +98,7 @@
 
 <template id="feed-tpl">
   <article class="panel">
+    <div class="preview"><img alt="" hidden><span data-f="nopic">No picture</span></div>
     <div class="card-head">
       <h2 data-f="name"></h2>
       <span class="badge" data-f="state"></span>
@@ -216,7 +225,7 @@ async function api(method, path, body) {
 const fmt = (v, unit = " ms", d = 0) => v == null ? "–" : `${v.toFixed(d)}${unit}`;
 
 function fillSettings(s) {
-  for (const k of ["delay_ms", "output_latency_ms", "ndi_prefix", "sink", "decoder"]) {
+  for (const k of ["delay_ms", "output_latency_ms", "preview_fps", "ndi_prefix", "sink", "decoder"]) {
     const el = $("#s-" + k);
     if (document.activeElement !== el) el.value = s[k];
   }
@@ -247,6 +256,7 @@ function makeCard(f) {
     el.querySelector("[data-a=remove]").onclick = async () => { await api("DELETE", `/api/feeds/${f.id}`); refresh(); };
   };
   $("#feeds").appendChild(el);
+  startPreview(card, f.id);
   return card;
 }
 
@@ -288,6 +298,32 @@ function updateCard(card, f, settings) {
   card.el.querySelector("[data-a=toggle]").textContent = f.enabled ? "Turn off" : "Turn on";
 }
 
+// Pull the latest thumbnail, wait, repeat. One request in flight per card, and
+// nothing is fetched while the tab is hidden or previews are turned off.
+function startPreview(card, id) {
+  const img = card.el.querySelector(".preview img");
+  const msg = card.el.querySelector("[data-f=nopic]");
+  let url = null;
+  const show = (text) => { img.hidden = !!text; msg.hidden = !text; if (text) msg.textContent = text; };
+  async function tick() {
+    if (!cards.has(id)) { if (url) URL.revokeObjectURL(url); return; }
+    const fps = state?.settings.preview_fps ?? 0;
+    if (!fps) { show("Preview off"); return setTimeout(tick, 1000); }
+    if (document.hidden) return setTimeout(tick, 1000);
+    try {
+      const r = await fetch(`/api/feeds/${id}/preview.jpg`, { cache: "no-store" });
+      if (r.status === 200) {
+        const age = (Date.now() + offset) / 1000 - parseFloat(r.headers.get("X-Frame-Time") || "0");
+        const next = URL.createObjectURL(await r.blob());
+        img.src = next; if (url) URL.revokeObjectURL(url); url = next;
+        show(age > 3 + 1 / fps ? "No new picture" : "");
+      } else show("No picture");
+    } catch { show("No picture"); }
+    setTimeout(tick, 1000 / Math.min(fps, 10));
+  }
+  setTimeout(tick, 0); // after the caller has registered the card
+}
+
 async function refresh() {
   try { state = await api("GET", "/api/state"); } catch { return; }
   offset = state.clock_ns / 1e6 - Date.now();
@@ -310,7 +346,7 @@ function tick() {
 
 $("#save-settings").onclick = async () => {
   const body = {};
-  for (const k of ["delay_ms", "output_latency_ms"]) body[k] = parseFloat($("#s-" + k).value);
+  for (const k of ["delay_ms", "output_latency_ms", "preview_fps"]) body[k] = parseFloat($("#s-" + k).value);
   for (const k of ["ndi_prefix", "sink", "decoder"]) body[k] = $("#s-" + k).value;
   await api("PATCH", "/api/settings", body); refresh();
 };

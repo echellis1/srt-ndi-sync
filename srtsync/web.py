@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .engine import Engine
 
@@ -50,6 +50,18 @@ def create_app(engine: Engine) -> FastAPI:
             return engine.update_feed(feed_id, changes)
         except (TypeError, ValueError) as e:
             raise HTTPException(400, str(e))
+
+    @app.get("/api/feeds/{feed_id}/preview.jpg")
+    def preview(feed_id: str):
+        feed = engine.feeds.get(feed_id)
+        if feed is None:
+            raise HTTPException(404)
+        frame = feed.preview()
+        if frame is None:
+            return Response(status_code=204)
+        jpeg, at = frame
+        return Response(jpeg, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store", "X-Frame-Time": f"{at:.3f}"})
 
     @app.delete("/api/feeds/{feed_id}")
     def remove_feed(feed_id: str):
