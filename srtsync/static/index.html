@@ -116,6 +116,12 @@
           <option value="manual">Manual (arrival time)</option>
         </select></label>
       <label>Trim (ms, + = later) <input data-c="trim_ms" type="number" step="1"></label>
+      <label>Timecode time zone
+        <select data-c="tc_zone">
+          <option value="auto">Auto-detect</option>
+          <option value="utc">UTC</option>
+          <option value="local">Same as this computer</option>
+        </select></label>
     </div>
     <div class="grid srt" style="margin-top:8px"></div>
     <div class="muted" style="margin-top:6px">Connects as: <span data-f="uri"></span></div>
@@ -218,13 +224,13 @@ function fillSettings(s) {
 
 function makeCard(f) {
   const el = $("#feed-tpl").content.firstElementChild.cloneNode(true);
-  for (const k of ["name", "mode", "trim_ms"]) el.querySelector(`[data-c=${k}]`).value = f[k];
+  for (const k of ["name", "mode", "trim_ms", "tc_zone"]) el.querySelector(`[data-c=${k}]`).value = f[k];
   const srt = srtFields(el.querySelector(".srt"));
   srt.fill(f);
   const card = { el, feed: f, saveError: "" };
   el.querySelector("[data-a=save]").onclick = async () => {
     const body = srt.read();
-    for (const k of ["name", "mode"]) body[k] = el.querySelector(`[data-c=${k}]`).value;
+    for (const k of ["name", "mode", "tc_zone"]) body[k] = el.querySelector(`[data-c=${k}]`).value;
     body.trim_ms = parseFloat(el.querySelector("[data-c=trim_ms]").value) || 0;
     try {
       const saved = await api("PATCH", `/api/feeds/${f.id}`, body);
@@ -253,8 +259,11 @@ function updateCard(card, f, settings) {
   q("state").textContent = { live: "Live", waiting: "Waiting for camera", error: "Error", stopped: "Off" }[st] || st;
   q("state").className = "badge " + st;
   q("tc").textContent = s.last_timecode || "--:--:--:--";
+  const zone = s.tc_zone_utc_offset_min == null ? "" : s.tc_zone_utc_offset_min === 0 ? " (UTC)" :
+    ` (UTC${s.tc_zone_utc_offset_min < 0 ? "−" : "+"}${Math.floor(Math.abs(s.tc_zone_utc_offset_min) / 60)}` +
+    `${Math.abs(s.tc_zone_utc_offset_min) % 60 ? ":" + String(Math.abs(s.tc_zone_utc_offset_min) % 60).padStart(2, "0") : ""})`;
   q("tcsrc").textContent = f.mode === "manual" ? "Manual sync" :
-    s.timecode_seen ? "Locked to timecode" : (s.state === "live" ? "No timecode found" : "");
+    s.timecode_seen ? "Locked to timecode" + zone : (s.state === "live" ? "No timecode found" : "");
   q("arrival").textContent = fmt(s.arrival_latency_ms);
   q("headroom").textContent = fmt(s.headroom_ms);
   q("late").textContent = s.late_frames;
@@ -263,7 +272,14 @@ function updateCard(card, f, settings) {
   q("render").textContent = fmt(s.capture_to_render_ms);
   q("uri").textContent = f.uri + (f.stream_id ? `, stream ID "${f.stream_id}"` : "")
     + (f.passphrase_set ? " (encrypted)" : "");
-  let warn = card.saveError || s.error || "";
+  let warn = card.saveError || "";
+  if (!warn && s.state !== "live" && s.problem) {
+    const ago = Math.max(0, Math.round(Date.now() / 1000 + offset / 1000 - s.problem_at));
+    warn = `${s.problem} (${ago < 60 ? ago + " s" : Math.round(ago / 60) + " min"} ago)`;
+  }
+  if (!warn && f.mode === "timecode") warn = s.clock_warning || "";
+  if (!warn) warn = s.error || "";
+  q("warn").title = s.problem_detail || "";
   if (!warn && s.state === "live" && f.mode === "timecode" && !s.timecode_seen)
     warn = "No timecode in this stream. Check NTP/timecode on the camera, or use Manual mode.";
   else if (!warn && s.headroom_ms != null && s.headroom_ms < 20)

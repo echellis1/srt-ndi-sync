@@ -60,3 +60,37 @@ def test_parses_generated_stream():
     res = p.parse_access_unit(sei)
     assert p.sps.pic_struct_present
     assert [str(t) for t in res.timestamps] == ["21:47:00:55"]
+
+
+def test_zone_utc_is_not_shifted():
+    c = TimecodeClock(60, zone="utc")
+    now = _epoch(21, 0, 1)
+    # a camera 4 minutes fast stays 4 minutes fast instead of snapping to a zone
+    assert c.to_epoch_ns(ClockTimestamp(21, 4, 1, 0), now) == _epoch(21, 4, 1)
+
+
+def test_zone_local_uses_this_computers_offset(monkeypatch):
+    import time as _t
+
+    class LT:
+        tm_gmtoff = -5 * 3600  # EST
+    monkeypatch.setattr(_t, "localtime", lambda *_: LT)
+    c = TimecodeClock(60, zone="local")
+    now = _epoch(0, 4, 0, day=20_001)  # 19:04 EST the previous evening
+    got = c.to_epoch_ns(ClockTimestamp(19, 7, 16, 0, drop_frame=True), now)
+    assert got == _epoch(0, 7, 16, day=20_001)  # camera 3 min 16 s fast, not wrapped a day
+
+
+def test_auto_zone_with_fast_camera():
+    # Kota's case: EST timecode 19:07:16;00 seen at 00:04:00 UTC -> 3m16s ahead, zone -5h
+    c = TimecodeClock(29.97, zone="auto")
+    now = _epoch(0, 4, 0, day=20_001)
+    got = c.to_epoch_ns(ClockTimestamp(19, 7, 16, 0, drop_frame=True), now)
+    assert got - now == 196 * NS
+    assert c.zone_offset_ns == 5 * 3600 * NS
+
+
+def test_drop_frame_uses_nominal_rate():
+    c = TimecodeClock(29.97, zone="utc")
+    now = _epoch(12, 0, 1)
+    assert c.to_epoch_ns(ClockTimestamp(12, 0, 0, 15, drop_frame=True), now) == _epoch(12, 0, 0, 500)

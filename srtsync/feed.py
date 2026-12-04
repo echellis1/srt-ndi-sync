@@ -52,6 +52,7 @@ class FeedConfig:
     passphrase: str = ""
     stream_id: str = ""  # optional SRT stream ID, e.g. for restreamers like Castr
     mode: str = "timecode"  # sync mode: "timecode" | "manual"
+    tc_zone: str = "auto"  # camera timecode time zone: "auto" | "utc" | "local"
     trim_ms: float = 0.0
     enabled: bool = True
 
@@ -60,6 +61,8 @@ class FeedConfig:
                      self.latency_ms, self.passphrase, self.stream_id)
         if self.mode not in ("timecode", "manual"):
             raise ValueError("sync mode must be timecode or manual")
+        if self.tc_zone not in TimecodeClock.ZONES:
+            raise ValueError("timecode time zone must be auto, utc or local")
 
     @property
     def uri(self) -> str:
@@ -89,9 +92,46 @@ class FeedStatus:
     headroom_ms: float | None = None  # time a frame waits before it is shown
     render_error_ms: float | None = None  # test sink only: shown vs. scheduled
     capture_to_render_ms: float | None = None  # test sink only
+    problem: str = ""  # last connection problem, in plain words (kept until live)
+    problem_detail: str = ""  # the raw GStreamer/SRT message
+    problem_at: float | None = None  # unix time
+    tc_zone_utc_offset_min: int | None = None  # camera timecode zone, e.g. -300 for EST
+    clock_warning: str = ""
     late_frames: int = 0
     resyncs: int = 0
     frames: int = 0
+
+
+def explain_srt_problem(message: str, cfg: "FeedConfig") -> str:
+    """Turn libsrt / srtsrc messages into something actionable."""
+    m = message.lower()
+    where = f"{cfg.host or 'this computer'}:{cfg.port}"
+    if "rejection" in m or "rejected" in m:
+        if "passphrase" in m or "bad secret" in m or "badsecret" in m:
+            return "Rejected: the passphrase doesn't match the other end."
+        return ("Rejected by the other end. Check the stream ID (pull links usually end in "
+                "m=request), the passphrase, and that the stream is live.")
+    if "timeout" in m or "timed out" in m:
+        if cfg.srt_mode == "listener":
+            return f"Nothing connected to port {cfg.port}. Check the camera's SRT target and firewalls."
+        return (f"No answer from {where}. Check the address and port, that the source is "
+                "online, and firewalls.")
+    if "resolve" in m or "getaddrinfo" in m or "name or service" in m:
+        return f"Can't find '{cfg.host}'. Check the spelling of the address."
+    if "address already in use" in m or "bind" in m:
+        return f"Port {cfg.port} is already in use by another feed or program."
+    if "refused" in m:
+        return f"{where} refused the connection. Check the port and the other end's SRT mode."
+    return message
+
+
+def _dur(ms: float) -> str:
+    s = abs(ms) / 1000
+    if s < 1:
+        return f"{abs(ms):.0f} ms"
+    if s < 90:
+        return f"{s:.1f} s"
+    return f"{int(s // 60)} min {int(s % 60)} s"
 
 
 def _ema(old, new, a=0.1):
@@ -111,7 +151,7 @@ class Feed:
         self._audio_caps = None
         self._audio_pad_seen = False
         self._parser = H264SeiParser()
-        self._tcclock = TimecodeClock()
+        self._tcclock = TimecodeClock(zone=self.cfg.tc_zone)
         self._base: int | None = None  # capture_time_ns - stream_pts
         self._last_pts: int | None = None
         self._restart_id = 0
@@ -119,6 +159,7 @@ class Feed:
         self._frame_times = collections.deque(maxlen=120)
         self._capture_by_pts: dict[int, int] = {}
         self._running = False
+        self._logged: dict[str, float] = {}
 
     # ---------------------------------------------------------------- control
     def start(self):
@@ -142,7 +183,11 @@ class Feed:
         """Forget the current timing and lock again on the next frame."""
         with self._lock:
             self._base = None
-            self._tcclock.reset()
+            self._tcclock = TimecodeClock(zone=self.cfg.tc_zone)
+            self.status.arrival_latency_ms = self.status.headroom_ms = None
+            self.status.render_error_ms = self.status.capture_to_render_ms = None
+            self._capture_by_pts.clear()
+            self.status.clock_warning = ""
             self.status.resyncs += 1
             self.status.late_frames = 0
 
@@ -163,7 +208,7 @@ class Feed:
         self._base = None
         self._last_pts = None
         self._parser = H264SeiParser()
-        self._tcclock = TimecodeClock()
+        self._tcclock = TimecodeClock(zone=self.cfg.tc_zone)
         self._capture_by_pts.clear()
 
     def _build_ingest(self):
@@ -171,6 +216,10 @@ class Feed:
         # set the URI as a property, not in the launch string, so passphrases
         # with quotes or spaces can't break parsing
         src = pipe.get_by_name("src")
+        if Gst.Uri.from_string(self.cfg.uri) is None:
+            self._ingest = pipe
+            self._fail(f"invalid SRT address: {self.cfg.uri}")
+            return
         src.set_property("uri", self.cfg.uri)
         if self.cfg.stream_id:
             # set directly: stream IDs often contain #!:: , = which a URI would mangle
@@ -180,8 +229,11 @@ class Feed:
         bus.add_signal_watch()
         bus.connect("message", self._on_bus, "ingest")
         self._ingest = pipe
-        self.status.state = "waiting"
-        self.status.error = ""
+        # fresh readings for the new connection; keep counters and the last problem
+        old = self.status
+        self.status = FeedStatus(state="waiting", problem=old.problem,
+                                 problem_detail=old.problem_detail, problem_at=old.problem_at,
+                                 late_frames=old.late_frames, resyncs=old.resyncs)
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             self._fail("could not start SRT input (check the URI / port)")
 
@@ -290,6 +342,9 @@ class Feed:
                 st.timecode_seen = True
                 st.last_timecode = str(tc)
                 st.arrival_latency_ms = _ema(st.arrival_latency_ms, (now - capture) / MS)
+                if self._tcclock.zone_offset_ns is not None:
+                    st.tc_zone_utc_offset_min = -self._tcclock.zone_offset_ns // (60 * SEC)
+                st.clock_warning = self._clock_warning(st.arrival_latency_ms)
 
             jumped = self._last_pts is not None and abs(pts - self._last_pts) > 2 * SEC
             self._last_pts = pts
@@ -312,6 +367,9 @@ class Feed:
 
             if self._output is None:
                 self._build_output(sample.get_caps())
+            if st.state != "live":
+                st.problem = st.problem_detail = ""
+                st.problem_at = None
             st.state = "live"
             vsrc = self._vsrc
             shift = target - pts
@@ -322,6 +380,20 @@ class Feed:
             out.dts = buf.dts + shift
         vsrc.emit("push-buffer", out)
         return Gst.FlowReturn.OK
+
+    def _clock_warning(self, arrival_ms: float) -> str:
+        """Arrival time outside what a network can do means the clocks disagree."""
+        delay = self.engine.settings.delay_ms
+        if abs(arrival_ms) > 30 * 60_000:
+            return ("The timecode is hours away from this computer's clock. It's probably in "
+                    "another time zone: set Timecode time zone to Auto-detect.")
+        if arrival_ms < -40:
+            return (f"This camera's clock is {_dur(-arrival_ms)} ahead of this computer. "
+                    "Check NTP on both (frames are held until their time comes).")
+        if arrival_ms > max(10_000, delay):
+            return (f"Frames arrive {_dur(arrival_ms)} after capture, more than the delay. "
+                    "Check NTP on the camera and this computer, or raise the delay.")
+        return ""
 
     def _on_audio_sample(self, sink):
         sample = sink.emit("pull-sample")
@@ -384,9 +456,25 @@ class Feed:
             self._fail("stream ended")
         elif t == Gst.MessageType.WARNING:
             w, _ = msg.parse_warning()
-            log.info("%s %s warning: %s", self.cfg.name, which, w.message)
+            self._note_problem(w.message, which)
+
+    def _note_problem(self, message: str, which: str = "ingest"):
+        """Keep the latest connection problem for the admin page; log each kind once per 10 s."""
+        now = time.time()
+        with self._lock:
+            st = self.status
+            if which == "ingest" and st.state != "live":
+                st.problem = explain_srt_problem(message, self.cfg)
+                st.problem_detail = message
+                st.problem_at = now
+            last = self._logged.get(message, 0)
+            if now - last < 10:
+                return
+            self._logged[message] = now
+        log.info("%s %s: %s", self.cfg.name, which, message)
 
     def _fail(self, message: str):
+        self._note_problem(message)
         with self._lock:
             self.status.state = "error"
             self.status.error = message
